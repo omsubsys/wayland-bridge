@@ -630,6 +630,27 @@ def ranks_a_pinned_window_over_a_special_workspace(windows):
 
 
 @check
+def probe_stray_release(windows):
+    window, log = windows.viewer()
+    focus(window)
+    for key, options in (("b", ""), ("SUPER + Super_L", "")):
+        name = key.split()[-1]
+        print("  bind", key, hyprctl(
+            "eval", f"hl.bind('{key}', hl.dsp.exec_cmd('echo {name} >> /tmp/binds'), "
+                    "{release = true, non_consuming = true})"))
+    agent = Agent(window).ready()
+    agent.motion(100, 100)
+    for keysym in (0x62, 0xFFEB):
+        for turn in (1, 2):
+            before = contents("/tmp/binds").split(), len(keys(log(), 1)), len(keys(log(), 0))
+            agent.tap(keysym)
+            time.sleep(1)
+            print(f"  tap {keysym:#x} #{turn}: binds {contents('/tmp/binds').split()[len(before[0]):]}, "
+                  f"app presses {len(keys(log(), 1)) - before[1]}, releases {len(keys(log(), 0)) - before[2]}")
+    agent.stop()
+
+
+@check
 def keeps_up_with_a_trackpad(windows):
     window, log = windows.viewer()
     focus(window)

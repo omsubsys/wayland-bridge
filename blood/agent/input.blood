@@ -343,6 +343,7 @@ priv fn State.press(mut s: State, h: hypr.Hyprland, mut w: wayland.Session, keys
         s.locked ^= keymap.locked_mask(keysym)
         s.hold(keysym, code)
     }
+    if pressed { w.key(s.time(), code, false) }
     w.key(s.time(), code, pressed)
     w.modifiers(s.depressed(), s.locked)
     if !pressed {
