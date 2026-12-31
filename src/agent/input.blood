@@ -13,6 +13,8 @@ pub struct State {
     priv window: u32
     /// Held keys in ascending keysym order.
     priv keys: Vec<Held>
+    /// The keys the consumer is holding, delivered or not.
+    priv down: Vec<u32>
     /// Held core buttons 1 to 3, ascending.
     priv buttons: Vec<u8>
     priv position: Option<(u32, u32)>
@@ -34,6 +36,7 @@ pub fn State.new(address: u64, window: u32, started: u64) -> State {
         address: address
         window: window
         keys: Vec.new<Held>()
+        down: Vec.new<u32>()
         buttons: Vec.new<u8>()
         position: .None
         frame: .None
@@ -435,7 +438,47 @@ priv fn State.hold(mut s: State, keysym: u32, code: u32) {
     s.keys = keys
 }
 
-priv fn State.press(mut s: State, h: hypr.Hyprland, mut w: wayland.Session, keysym: u32, pressed: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+/// Note a key the consumer pressed or released, delivered or not. True for a
+/// new press: not a repeat, and not a key it has held since before.
+pub fn State.note(mut s: State, keysym: u32, pressed: bool) -> bool {
+    let new = pressed && !s.down.contains(keysym)
+    if new { s.down.push(keysym) }
+    if !pressed { s.down.retain { k => k != keysym } }
+    new
+}
+
+/// The consumer holds nothing any more.
+pub fn State.forget_keys(mut s: State) {
+    s.down.clear()
+}
+
+/// Give the window the keyboard for a new key press, when the consumer has
+/// moved to it from another streamed window: it tells the agent nothing until it
+/// types or clicks. Focus anywhere else was put there on the guest itself and
+/// stays. A window that is not shown is left alone. The caller checks what came
+/// of it.
+priv fn State.take_keyboard(mut s: State, mut h: hypr.Hyprland) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let .Some(active) = h.active_address()? else { return }
+    if active == s.address || !h.marked(active) { return }
+    let .Some(client) = h.window(s.window)? else { return }
+    s.owns(client)?
+    if client.is_listed() {
+        h.focus_window(s.address)?
+    }
+}
+
+priv fn State.press(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, keysym: u32, pressed: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let new = s.note(keysym, pressed)
+    // Under a session lock a virtual keyboard types into the lock screen, while
+    // Hyprland still calls the window active.
+    if pressed && h.locked()? {
+        s.release(mut w)
+        s.dropped("a key press: the session is locked")
+        return
+    }
+    if new && keysym != 0 {
+        s.take_keyboard(mut h)?
+    }
     if !s.focused(h)? {
         s.release(mut w)
         if pressed {
@@ -470,9 +513,23 @@ priv fn State.press(mut s: State, h: hypr.Hyprland, mut w: wayland.Session, keys
 
 pub fn State.apply(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, event: protocol.Input) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     match event {
-        .ReleaseAll => s.release(mut w)
+        .ReleaseAll => {
+            s.release(mut w)
+            s.forget_keys()
+        }
         .Motion { x, y } => s.motion(mut h, x, y)?
         .Button { button, pressed } => s.click(mut h, mut w, button, pressed)?
-        .Key { keysym, pressed } => s.press(h, mut w, keysym, pressed)?
+        .Key { keysym, pressed } => s.press(mut h, mut w, keysym, pressed)?
     }
+}
+
+test "only a new press is one: not a repeat, nor a key held since before" {
+    let s = State.new(1, 1, 0)
+    assert s.note(0x61, true)
+    assert !s.note(0x61, true)
+    assert s.note(0x62, true)
+    assert !s.note(0x61, false)
+    assert s.note(0x61, true)
+    s.forget_keys()
+    assert s.note(0x62, true)
 }

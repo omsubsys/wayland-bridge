@@ -259,6 +259,8 @@ pub fn parse_active(response: [u8]) -> Option<u64> fails { sys.Failed } {
 pub struct Hyprland {
     priv socket: str
     priv event_socket: str
+    priv runtime_dir: str
+    priv instance: str
     /// Set once Hyprland answers a dispatch as its Lua parser does.
     priv lua: bool
 }
@@ -271,7 +273,33 @@ pub fn Hyprland.new(instance: str, runtime_dir: str) -> Hyprland fails { sys.Fai
         fail sys.Failed { reason: "runtime directory must be absolute" }
     }
     let base = std.path.join(std.path.join(runtime_dir, "hypr"), instance)
-    Hyprland { socket: std.path.join(base, ".socket.sock"), event_socket: std.path.join(base, ".socket2.sock"), lua: false }
+    Hyprland {
+        socket: std.path.join(base, ".socket.sock")
+        event_socket: std.path.join(base, ".socket2.sock")
+        runtime_dir: runtime_dir.clone()
+        instance: instance.clone()
+        lua: false
+    }
+}
+
+/// Mark a window as streamed until the descriptor returned is closed, or -1.
+pub fn Hyprland.mark(h: Hyprland, address: u64) -> i32 needs { sys.Shim } {
+    sys.Shim.bridge_mark_hold(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address)
+}
+
+/// Whether either bridge agent is streaming a window.
+pub fn Hyprland.marked(h: Hyprland, address: u64) -> bool needs { sys.Shim } {
+    sys.Shim.bridge_mark_live(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address) == 1
+}
+
+/// What `locked` answers. A Hyprland without it answers with no JSON.
+pub fn parse_locked(response: [u8]) -> bool {
+    std.text.from_utf8_lossy(response).contains("\"locked\": true")
+}
+
+/// Whether the session is locked.
+pub fn Hyprland.locked(h: Hyprland) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    parse_locked(h.request("j/locked")?.view_of())
 }
 
 priv fn await_ready(fd: i32, events: i16) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {

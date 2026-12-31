@@ -5,6 +5,7 @@ Usage: e2e.py AGENT [NAME-SUBSTRING...]
 """
 
 import faulthandler
+import fcntl
 import itertools
 import json
 import socket
@@ -1089,7 +1090,9 @@ def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     assert where <= warps, (where, warps)
     assert focus <= warps + 4, (focus, warps)
     assert scenes <= 2 * warps + 4, (scenes, warps)
-    assert len(asked) == warps + scenes + where + focus, sorted(set(asked))
+    # The one key press asks whether the session is locked.
+    assert asked.count("j/locked") == 1, asked.count("j/locked")
+    assert len(asked) == warps + scenes + where + focus + 1, sorted(set(asked))
 
 
 @test
@@ -1290,6 +1293,120 @@ def a_wide_border_is_part_of_the_grab_area(fixture):
     click(stream)
     settled(fixture, stream)
     assert not fixture.wayland.buttons()
+
+
+def lock(kind):
+    """A struct flock over the whole file, as Linux lays it out."""
+    return struct.pack("hhqqi", kind, os.SEEK_SET, 0, 0, 0)
+
+
+def mark_path(fixture, address):
+    directory = os.path.join(fixture.runtime, "omsubsys-streamed")
+    os.makedirs(directory, 0o700, exist_ok=True)
+    return os.path.join(directory, f"test_{int(address, 16):x}")
+
+
+def mark(fixture, address):
+    """Stream a window as another agent would; closing the result ends that."""
+    fd = os.open(mark_path(fixture, address), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.fcntl(fd, fcntl.F_OFD_SETLK, lock(fcntl.F_RDLCK))
+    return fd
+
+
+def is_marked(fixture, address):
+    fd = os.open(mark_path(fixture, address), os.O_RDONLY | os.O_CREAT, 0o600)
+    try:
+        found = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, lock(fcntl.F_WRLCK))
+    finally:
+        os.close(fd)
+    return struct.unpack("hhqqi", found)[0] != fcntl.F_UNLCK
+
+
+OTHER = "0x999"
+
+
+@test
+def a_view_only_transport_marks_nothing(fixture):
+    stream = fixture.stream()
+    stream.expect(FRAME)
+    assert not is_marked(fixture, ADDRESS)
+
+
+@test
+def a_transport_that_takes_input_marks_its_window(fixture):
+    typist = fixture.stream(allow_input=True)
+    typist.expect(FRAME)
+    assert is_marked(fixture, ADDRESS)
+    # However it dies.
+    typist.process.kill()
+    typist.process.wait()
+    assert not is_marked(fixture, ADDRESS)
+
+
+@test
+def a_new_press_takes_the_keyboard_from_another_streamed_window(fixture):
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    held = mark(fixture, OTHER)
+    fixture.hypr.active = OTHER
+    stream.key(A, True)
+    until(lambda: (KEY_A, 1) in fixture.wayland.keys(), "the key")
+    assert fixture.hypr.active == ADDRESS
+    os.close(held)
+
+
+@test
+def focus_on_any_other_window_stays(fixture):
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+
+    def dropped(why):
+        stream.key(A, True)
+        stream.key(A, False)
+        settled(fixture, stream)
+        assert fixture.hypr.active == OTHER and not fixture.wayland.keys(), why
+
+    fixture.hypr.active = OTHER
+    dropped("no agent ever marked it")
+    os.close(mark(fixture, OTHER))
+    dropped("the agent that marked it has gone")
+    held = mark(fixture, OTHER)
+    fixture.hypr.replies["j/locked"] = json.dumps({"locked": True}).encode()
+    dropped("the session is locked")
+    assert not any("focus" in request for request in fixture.hypr.log), fixture.hypr.log
+    del fixture.hypr.replies["j/locked"]
+    fixture.hypr.focus_moves = False
+    dropped("Hyprland kept the focus, as under a modal dialog")
+    os.close(held)
+
+
+@test
+def no_key_is_typed_under_a_session_lock(fixture):
+    stream = fixture.stream(allow_input=True)
+    holding(fixture, stream)
+    fixture.hypr.replies["j/locked"] = json.dumps({"locked": True}).encode()
+    keys = len(fixture.wayland.keys())
+    stream.key(B, True)
+    released(fixture)
+    settled(fixture, stream)
+    assert (KEY_B, 1) not in fixture.wayland.keys()[keys:]
+
+
+@test
+def a_key_held_since_before_takes_no_keyboard(fixture):
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    fixture.hypr.active = OTHER
+    stream.key(A, True)
+    settled(fixture, stream)
+    held = mark(fixture, OTHER)
+    stream.key(A, True)
+    settled(fixture, stream)
+    assert fixture.hypr.active == OTHER and not fixture.wayland.keys()
+    stream.key(A, False)
+    stream.key(A, True)
+    until(lambda: (KEY_A, 1) in fixture.wayland.keys(), "a new press")
+    os.close(held)
 
 
 @test

@@ -8,7 +8,7 @@ Package {
         Dep { name: "protocol", source: .Git { url: "https://github.com/omsubsys/x11-bridge", rev: "89a92f92cbf4e641b7b0dde01f8f6d8f1d44caad", path: "src/protocol" } }
     ]
     ffi: Ffi {
-        symbols: ["wb_*"]
-        common: Link { c_sources: ["shim.c"] }
+        symbols: ["wb_*", "bridge_*"]
+        common: Link { c_sources: ["shim.c", "streamed.c"] }
     }
 }

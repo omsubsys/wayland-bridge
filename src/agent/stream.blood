@@ -443,6 +443,10 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
     }
     let hello = std.bytes.Bytes.new()
     transport.encode(generation, 0, .Hello { capabilities: offered }, mut hello)?
+    // So that the other transports know the keyboard may be taken from it. A
+    // window that cannot be marked is only left as it was.
+    let mark = if allow_input { hyprland.mark(address) } else { -1 }
+    defer sys.close(mark)
     let events = hyprland.listen()
     // Again now that a close would be heard: an address is reused.
     if pid is .Some(expected) {

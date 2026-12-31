@@ -152,7 +152,13 @@ keymap to evdev codes; modifier keys update the virtual keyboard modifier mask,
 and lock keys toggle their locked bit. A keysym with no level-zero keycode is
 dropped with a line on standard error, and nothing is held for it.
 Keyboard events are injected only while the selected window has Hyprland
-keyboard focus: pressing a key while unfocused releases held input. Focus loss,
+keyboard focus: pressing a key while unfocused releases held input. A consumer
+that switches between its windows, with Alt+Tab say, only starts typing into
+another stream, so a new key press first moves the focus to this window when it
+is on another streamed window (see [Streamed window
+marks](#streamed-window-marks)). Focus on any other window stays there. No key
+is pressed while the session is locked, so a lock screen cannot be unlocked
+through a stream. Focus loss,
 pause, hide/unmap, transport errors, transport EOF and `SIGHUP`, `SIGINT`,
 `SIGQUIT` or `SIGTERM` release keys and buttons held by this transport.
 `Input::ReleaseAll` releases them explicitly.
@@ -183,6 +189,30 @@ tiled and floated again by hand still counts.
 `--pid PID`, with `--window`, refuses a window that process does not own.
 Hyprland reuses the addresses of closed windows, so a caller that chose a
 window by its process should pass it.
+
+## Streamed window marks
+
+Under Hyprland, [`x11-bridge-agent`](https://github.com/omsubsys/x11-bridge) and `wayland-bridge-agent` share one record of
+which windows are being streamed, so that typing follows a consumer from either
+kind of window to the other. Each repository carries the same
+`src/agent/streamed.c`; a change to the contract belongs in both.
+
+- A window's mark is the file
+  `$XDG_RUNTIME_DIR/omsubsys-streamed/<HYPRLAND_INSTANCE_SIGNATURE>_<address>`,
+  the Hyprland window address in lower-case hex without `0x`.
+- The directory is this user's, mode 0700. Neither it nor a mark may be a
+  symbolic link. Otherwise nothing is marked and nothing counts as marked.
+- A transport that takes input holds a read lock on the file that belongs to its
+  open file description (`fcntl` `F_OFD_SETLK`), so several can hold it and the
+  kernel drops it when the process goes, however it goes. A mark is live only
+  while such a lock is held, which `F_OFD_GETLK` tells without taking one. The
+  file itself means nothing and is left behind.
+- A new key press, not a repeat or a key held since before, moves the focus to
+  the transport's window only while Hyprland's active window has a live mark,
+  and never under a session lock. A dialog or launcher that holds the keyboard
+  keeps it: Hyprland refuses the request and the key is dropped.
+- An agent from before this neither marks nor looks, so a switch to or from its
+  windows needs a click, as it did.
 
 ## Verification
 

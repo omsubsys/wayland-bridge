@@ -282,3 +282,56 @@ test "a window is refused to a process that does not own it" {
     }
     clients[0].check_owner(42)?
 }
+
+test "a locked session is told from an unlocked one and from no answer" {
+    assert parse_locked(std.bytes.of_str("{\n    \"locked\": true\n}").view_of())
+    assert !parse_locked(std.bytes.of_str("{\n    \"locked\": false\n}").view_of())
+    assert !parse_locked(std.bytes.of_str("unknown request").view_of())
+}
+
+/// A new directory only this user can open.
+priv fn scratch() -> str needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let path = "/tmp/bridge-marks-${std.sys.Clock.now()}"
+    std.os.mkdir(path, 448)?
+    path
+}
+
+test "a window is marked only while somebody holds its mark" {
+    provide { std.os.Libc, std.sys.Host, sys.Shim } {
+        try {
+            let runtime = scratch()?
+            let h = Hyprland.new("sig", runtime)?
+            assert !h.marked(0x1f)
+            let first = h.mark(0x1f)
+            let second = h.mark(0x1f)
+            assert first >= 0 && second >= 0 && h.marked(0x1f) && !h.marked(0x20)
+            sys.close(first)
+            assert h.marked(0x1f)
+            sys.close(second)
+            // The file stays, and says nothing.
+            assert !h.marked(0x1f)
+            std.sys.Fs.remove_tree(runtime)?
+        } catch {
+            sys.Failed { .. } | std.os.Errno { .. } | std.sys.IoError { .. } => assert false
+        }
+    }
+}
+
+test "marks are refused where others could write them" {
+    provide { std.os.Libc, std.sys.Host, sys.Shim } {
+        try {
+            let runtime = scratch()?
+            let h = Hyprland.new("sig", runtime)?
+            // A directory open to the group, and a link in its place.
+            std.os.mkdir("$runtime/omsubsys-streamed", 504)?
+            assert h.mark(1) < 0 && !h.marked(1)
+            std.sys.Fs.remove_tree("$runtime/omsubsys-streamed")?
+            std.os.mkdir("$runtime/elsewhere", 448)?
+            std.os.symlink("$runtime/elsewhere", "$runtime/omsubsys-streamed")?
+            assert h.mark(1) < 0 && !h.marked(1)
+            std.sys.Fs.remove_tree(runtime)?
+        } catch {
+            sys.Failed { .. } | std.os.Errno { .. } | std.sys.IoError { .. } => assert false
+        }
+    }
+}
