@@ -179,6 +179,8 @@ priv struct View {
     /// Wherever the pointer is, its input reaches the window. A pointer lock
     /// keeps it from going where it is sent.
     landed: bool
+    /// The shell to ask whether a notification is at the position.
+    notices: Option<i32>
 }
 
 /// Say on standard error that input was dropped and why, at most once a
@@ -205,6 +207,27 @@ priv fn State.dropped(mut s: State, why: str) needs { sys.Shim, std.os.Libc, std
 priv fn say(line: str) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed, std.os.Errno } {
     if sys.poll([2], [sys.POLLOUT], 0)? != 0 {
         let _ = std.os.Libc.write(2, std.bytes.of_str(line).view_of())?
+    }
+}
+
+/// Whether a notification of the shell `pid` is at the desktop position, where
+/// the pointer is to be. When it cannot be told, there is none.
+priv fn State.notified(s: State, mut h: hypr.Hyprland, pid: i32, x: i64, y: i64) -> bool needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    // Hyprland finds what is under a still pointer anew only when it moves, and
+    // a notification may have come up under it.
+    h.move_cursor(x, y)?
+    match sys.shell_probe(pid) {
+        .Some(reply) => match hypr.parse_probe(reply.view_of()) {
+            .Under => true
+            .Unknown => false
+            // The shell may not yet have seen the pointer arrive when it was
+            // first asked. By a second answer it has.
+            .Apart => match sys.shell_probe(pid) {
+                .Some(again) => hypr.parse_probe(again.view_of()) is .Under
+                .None => false
+            }
+        }
+        .None => false
     }
 }
 
@@ -238,6 +261,7 @@ priv fn State.look(s: State, h: hypr.Hyprland, x: u32, y: u32) -> Option<View> n
         follows: scene.follows
         there: scene.pointer == .Some((global_x, global_y))
         pointer: scene.pointer
+        notices: hypr.notices_at(scene.notices, global_x, global_y)
     })
 }
 
@@ -292,6 +316,12 @@ pub fn State.scroll(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
         // the input on the focused window whatever is under the pointer.
         if !moved.landed || (!moved.there && !moved.focused) {
             s.dropped("a scroll: the pointer is not on the window")
+            return
+        }
+    }
+    if view.notices is .Some(pid) {
+        if s.notified(mut h, pid, view.x, view.y)? {
+            s.dropped("a scroll: a notification is at the position")
             return
         }
     }
@@ -398,6 +428,12 @@ priv fn State.click(mut s: State, mut h: hypr.Hyprland, mut w: wayland.Session, 
         if !view.landed || !held {
             s.dropped("a button press: the pointer is not on the window")
             return
+        }
+        if view.notices is .Some(pid) {
+            if s.notified(mut h, pid, view.x, view.y)? {
+                s.dropped("a button press: a notification is at the position")
+                return
+            }
         }
         w.button(s.time(), linux_button(button), true)
         w.pointer_frame()

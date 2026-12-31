@@ -124,7 +124,7 @@ priv fn monitors(reply: str) -> Vec<Monitor> {
 }
 
 priv fn layers(reply: str, seen: Vec<Monitor>) -> Vec<Area> {
-    parse_layers(std.bytes.of_str(reply).view_of(), seen, Vec.new<Client>())
+    parse_layers(std.bytes.of_str(reply).view_of(), seen, Vec.new<Client>()).cover
 }
 
 test "a window is reached only where nothing is drawn over it" {
@@ -380,4 +380,40 @@ test "placement follows a monitor's offset, scale, turn and reserved strips" {
     assert fits(2, -1000, 0, 800, 1600, portrait) == .None
     // Without a reserved list the whole monitor is used.
     assert fits(0, 1900, 0, 100, 100, "[{\"id\":0,\"width\":1920,\"height\":1080,\"scale\":1.0}]") == .Some((1820, 0))
+}
+
+priv fn barred_screen() -> Vec<Monitor> {
+    monitors(r#"[{"id":0,"name":"A","width":1920,"height":1080,"scale":1,"reserved":[0,26,0,0],"activeWorkspace":{"name":"1"},"specialWorkspace":{"name":""}}]"#)
+}
+
+test "a shell overlay filling its monitor is cover, and an unknown one is not" {
+    let other = layers(r#"{"A":{"levels":{"3":[{"x":0,"y":0,"w":1920,"h":1080,"namespace":"some-shell","pid":5}]}}}"#, barred_screen())
+    assert(other.is_empty())
+    let menu = layers(r#"{"A":{"levels":{"3":[{"x":0,"y":0,"w":1920,"h":1080,"namespace":"omarchy-menu","pid":5}]}}}"#, barred_screen())
+    assert(menu.len() == 1 && menu[0].width == 1920 && menu[0].height == 1080)
+}
+
+test "a notification surface is asked about where it takes no reserved strip" {
+    let found = parse_layers(std.bytes.of_str(r#"{"A":{"levels":{"3":[
+        {"x":1341,"y":0,"w":579,"h":1080,"namespace":"omarchy-notifications","pid":1393}
+    ]}}}"#).view_of(), barred_screen(), Vec.new<Client>())
+    // Only its part of the bar's strip is cover.
+    assert(found.cover.len() == 1 && found.cover[0].height == 26)
+    assert(notices_at(found.notices, 1700, 60) == .Some(1393))
+    assert(notices_at(found.notices, 1340, 60) == .None)
+}
+
+priv fn deck(reply: str) -> Deck {
+    parse_probe(std.bytes.of_str(reply).view_of())
+}
+
+test "the shell's answer says whether the pointer is on a notification" {
+    assert(deck(r#"{"toasts":2,"expanded":true,"keyboardMode":false}"#) is .Under)
+    assert(deck(r#"{"toasts":2,"expanded":false,"keyboardMode":false}"#) is .Apart)
+    assert(deck(r#"{"toasts":0,"expanded":true,"keyboardMode":false}"#) is .Unknown)
+    assert(deck(r#"{"toasts":2,"expanded":true,"keyboardMode":true}"#) is .Unknown)
+    assert(deck(r#"{"toasts":2}"#) is .Unknown)
+    assert(deck("  WARN: Detected locale \"C\"\nQt depends {on} UTF-8.\n{\"toasts\":1,\"expanded\":true}\n") is .Under)
+    assert(deck("Function not found.") is .Unknown)
+    assert(deck("") is .Unknown)
 }

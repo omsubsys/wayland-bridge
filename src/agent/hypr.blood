@@ -394,6 +394,7 @@ pub struct Scene {
     pub clients: Vec<Client>
     pub monitors: Vec<Monitor>
     pub layers: Vec<Area>
+    pub notices: Vec<Notices>
     pub active: Option<u64>
     /// Whether Hyprland moves pointer focus to an unfocused window under the
     /// pointer. With `input:follow_mouse` 0 it stays where it was.
@@ -505,7 +506,8 @@ pub fn parse_scene(reply: [u8]) -> Scene fails { sys.Failed } {
         pointer: parse_pointer(reply[pointer_at..pointer_end])
         clients: move clients
         monitors: move monitors
-        layers: move layers
+        layers: move layers.cover
+        notices: move layers.notices
     }
 }
 

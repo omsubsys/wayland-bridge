@@ -687,7 +687,8 @@ class Stream:
             # in a fork of this threaded process, which can deadlock.
             command = ["/bin/sh", "-c", f'trap "" {int(ignoring)}; exec "$@"', "sh", *command]
         self.process = subprocess.Popen(
-            command, env={"XDG_RUNTIME_DIR": fixture.runtime},
+            # The first directory is where a test puts a stand-in for a program.
+            command, env={"XDG_RUNTIME_DIR": fixture.runtime, "PATH": f"{fixture.runtime}/bin:/usr/bin:/bin"},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
         )
         self.raw = bytearray()

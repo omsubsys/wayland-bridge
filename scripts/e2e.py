@@ -766,6 +766,97 @@ def a_window_that_appears_during_the_warp_gets_nothing(fixture):
         assert not axes(fixture) and not fixture.wayland.buttons(), send.__name__
 
 
+def shell_layers(fixture, *surfaces):
+    """An Omarchy shell's layers over the fixture's monitor, and a stand-in for
+    `qs` that answers with what `probe` holds and notes what it was asked."""
+    monitors = [{"id": 0, "name": "A", "width": 1280, "height": 720, "scale": 1,
+                 "activeWorkspace": {"name": "1"}, "specialWorkspace": {"name": ""},
+                 "reserved": [0, 0, 0, 0]}]
+    fixture.hypr.replies["j/monitors"] = json.dumps(monitors).encode()
+    layers = [dict(namespace=name, x=x, y=y, w=w, h=h, pid=1393) for name, x, y, w, h in surfaces]
+    fixture.hypr.replies["j/layers"] = json.dumps({"A": {"levels": {"3": layers}}}).encode()
+    bin = os.path.join(fixture.runtime, "bin")
+    os.makedirs(bin, exist_ok=True)
+    with open(os.path.join(bin, "qs"), "w") as script:
+        script.write('#!/bin/sh\necho "$*" >> "$XDG_RUNTIME_DIR/asked"\n. "$XDG_RUNTIME_DIR/probe"\n')
+    os.chmod(os.path.join(bin, "qs"), 0o755)
+
+
+def probe(fixture, reply=None, script=None):
+    """What the stand-in does from now on, and forget what it was asked."""
+    with open(os.path.join(fixture.runtime, "probe"), "w") as out:
+        out.write(script if script is not None else f"echo '{json.dumps(reply)}'\n")
+    with open(os.path.join(fixture.runtime, "asked"), "w"):
+        pass
+
+
+def asked(fixture):
+    with open(os.path.join(fixture.runtime, "asked")) as lines:
+        return lines.read().splitlines()
+
+
+@test
+def a_press_and_a_scroll_on_a_notification_are_dropped(fixture):
+    shell_layers(fixture, ("omarchy-notifications", 0, 0, 579, 700))
+    # Qt puts its warnings on standard output, ahead of the reply.
+    probe(fixture, script='echo "  WARN: Detected locale C"\necho \'{"toasts":2,"expanded":true,"keyboardMode":false}\'\n')
+    stream = pointed(fixture)
+    click(stream)
+    settled(fixture, stream)
+    assert not fixture.wayland.buttons()
+    assert asked(fixture) == ["ipc --pid 1393 call notifications probe"], asked(fixture)
+    time.sleep(1.1)  # the next drop is said too
+    scroll(stream)
+    settled(fixture, stream)
+    assert not axes(fixture)
+    stream.eof()
+    status, errors = stream.wait()
+    assert status == 0, errors
+    for what in ("a button press", "a scroll"):
+        assert f"dropped {what}: a notification is at the position" in errors, errors
+
+
+@test
+def a_press_near_notifications_arrives_unless_the_shell_says_it_is_on_one(fixture):
+    shell_layers(fixture, ("omarchy-notifications", 0, 0, 579, 700))
+    replies = {
+        # What to answer, and how often it is asked.
+        "shown elsewhere": (dict(reply={"toasts": 2, "expanded": False, "keyboardMode": False}), 2),
+        "none shown": (dict(reply={"toasts": 0, "expanded": False, "keyboardMode": False}), 1),
+        "held open by the keyboard": (dict(reply={"toasts": 2, "expanded": True, "keyboardMode": True}), 1),
+        "no such method": (dict(script="echo 'Function not found.'\n"), 1),
+        "a failure": (dict(script="exit 1\n"), 1),
+        "no answer": (dict(script="exec sleep 30\n"), 1),
+    }
+    probe(fixture, script="exit 1\n")
+    stream = pointed(fixture)
+    for name, (answer, times) in replies.items():
+        probe(fixture, **answer)
+        before = fixture.wayland.buttons().count((LEFT_BUTTON, 1))
+        click(stream)
+        settled(fixture, stream)
+        assert fixture.wayland.buttons().count((LEFT_BUTTON, 1)) == before + 1, name
+        assert len(asked(fixture)) == times, (name, asked(fixture))
+    # Away from the surface the shell is not asked at all.
+    fixture.hypr.clients = [client(at=[700, 200])]
+    probe(fixture, {"toasts": 2, "expanded": True, "keyboardMode": False})
+    before = fixture.wayland.buttons().count((LEFT_BUTTON, 1))
+    click(stream)
+    settled(fixture, stream)
+    assert fixture.wayland.buttons().count((LEFT_BUTTON, 1)) == before + 1
+    assert not asked(fixture)
+
+
+@test
+def a_press_under_a_shell_overlay_is_dropped(fixture):
+    shell_layers(fixture, ("omarchy-menu", 0, 0, 1280, 720))
+    stream = pointed(fixture)
+    click(stream)
+    scroll(stream)
+    settled(fixture, stream)
+    assert not fixture.wayland.buttons() and not axes(fixture)
+
+
 @test
 def scroll_to_an_unfocused_window_needs_the_pointer_to_follow(fixture):
     fixture.hypr.replies["j/getoption input:follow_mouse"] = b'{"option": "input:follow_mouse", "int": 0, "set": true}'

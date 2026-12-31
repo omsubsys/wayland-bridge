@@ -33,6 +33,32 @@ pub struct Area {
     pub height: i64
 }
 
+/// A layer surface of the Omarchy shell's notifications. It takes the pointer
+/// only over its cards, which only the shell, `pid`, knows the place of.
+@derive(Copy)
+pub struct Notices {
+    pub area: Area
+    pub pid: i32
+}
+
+pub struct Layers {
+    /// Where the pointer does not reach a window.
+    pub cover: Vec<Area>
+    pub notices: Vec<Notices>
+}
+
+/// Whether the Omarchy shell maps `namespace` only while it is open, filling a
+/// monitor to take every click on it: menus, pickers, panels and prompts.
+priv fn overlay(name: str) -> bool {
+    name == "omarchy-menu" || name == "omarchy-dock-apps" ||
+        name == "omarchy-image-selector" || name == "omarchy-emojis" ||
+        name == "omarchy-clipboard" || name == "omarchy-reminders" ||
+        name == "omarchy-keyboard-panel" || name == "omarchy-keyboard-panel-dismiss" ||
+        name == "omarchy-network-speedtest" || name == "omarchy-disk-speedtest" ||
+        name == "omarchy-network-qr" || name == "omarchy-fingerprint" ||
+        name == "omarchy-polkit"
+}
+
 /// The text of an object member that is a string or a number, or empty.
 priv fn member_text(v: std.json.Value, key: str) -> str {
     let .Object { keys, values } = v else { return "" }
@@ -163,15 +189,20 @@ priv fn clip(layer: Area, m: Monitor, mut found: Vec<Area>) {
 /// The list does not say which surfaces let the pointer through, and shells keep
 /// large invisible ones mapped. So a layer counts only inside the strips its
 /// monitor reserves, which is where panels are. A click on a popup elsewhere
-/// goes to the popup. A layer filling its monitor is left out, and so is a top
-/// layer that Hyprland has hidden under a fullscreen window, which gets no
-/// input. One mapped since the window went fullscreen is not hidden.
-pub fn parse_layers(response: [u8], monitors: Vec<Monitor>, clients: Vec<Client>) -> Vec<Area> {
+/// goes to the popup. A layer filling its monitor is left out, unless it is one
+/// of the Omarchy shell's overlays, and so is a top layer that Hyprland has
+/// hidden under a fullscreen window, which gets no input. One mapped since the
+/// window went fullscreen is not hidden. The shell's notification surfaces are
+/// also listed apart, to be asked about.
+pub fn parse_layers(response: [u8], monitors: Vec<Monitor>, clients: Vec<Client>) -> Layers {
     let found = Vec.new<Area>()
+    let notices = Vec.new<Notices>()
     let value = std.json.decode_value_bytes(response, 128) catch {
-        std.json.Bad { .. } => return move found
+        std.json.Bad { .. } => return Layers { cover: move found, notices: move notices }
     }
-    let .Object { keys: names, values: outputs } = value else { return move found }
+    let .Object { keys: names, values: outputs } = value else {
+        return Layers { cover: move found, notices: move notices }
+    }
     for m in 0..names.len() {
         let width: i64 = 0
         let height: i64 = 0
@@ -199,8 +230,18 @@ pub fn parse_layers(response: [u8], monitors: Vec<Monitor>, clients: Vec<Client>
                         width: member_number(items[i], "w")
                         height: member_number(items[i], "h")
                     }
-                    if width > 0i64 && area.width >= width && area.height >= height { continue }
                     if fullscreen && levels[l] == "2" && transparent(items[i]) { continue }
+                    let name = member_text(items[i], "namespace")
+                    if width > 0i64 && area.width >= width && area.height >= height {
+                        if overlay(name) { found.push(area) }
+                        continue
+                    }
+                    if name == "omarchy-notifications" {
+                        let pid = member_number(items[i], "pid")
+                        if pid > 0i64 && pid <= std.i32.MAX.to_i64() {
+                            notices.push(Notices { area: area, pid: pid.to_i32() })
+                        }
+                    }
                     // Without the monitor's strips, the whole layer counts.
                     if on is .Some(at) && width > 0i64 && monitors[at].reserved.len() == 4 {
                         clip(area, monitors[at], mut found)
@@ -211,7 +252,63 @@ pub fn parse_layers(response: [u8], monitors: Vec<Monitor>, clients: Vec<Client>
             }
         }
     }
-    move found
+    Layers { cover: move found, notices: move notices }
+}
+
+/// The process to ask whether a notification is under the pointer at `x, y`.
+pub fn notices_at(notices: Vec<Notices>, x: i64, y: i64) -> Option<i32> {
+    for n in notices {
+        if contains(x, y, n.area.x, n.area.y, n.area.width, n.area.height, 0) { return .Some(n.pid) }
+    }
+    .None
+}
+
+/// What the shell says of its notifications and the pointer.
+@derive(Copy)
+pub enum Deck {
+    /// None are shown, or it cannot be told.
+    Unknown
+    /// The pointer is on them.
+    Under
+    /// Some are shown, and the pointer is elsewhere.
+    Apart
+}
+
+/// The reply of the shell's `notifications probe`. `expanded` is set while the
+/// pointer is on the cards, as their input region has it. It is also set while
+/// the shell's keyboard mode holds them open, which says nothing of the pointer.
+///
+/// `qs` also prints Qt's warnings on standard output, as when the locale is not
+/// UTF-8, so the reply is read from the line that opens an object.
+pub fn parse_probe(response: [u8]) -> Deck {
+    let start: u64 = 0
+    while start < response.len() && !(response[start] == '{' && (start == 0 || response[start - 1] == '\n')) {
+        start += 1
+    }
+    let value = std.json.decode_value_bytes(response[start..], 32) catch {
+        std.json.Bad { .. } => return .Unknown
+    }
+    let .Object { keys, values } = value else { return .Unknown }
+    let toasts: i64 = 0
+    let expanded: Option<bool> = .None
+    for i in 0..keys.len() {
+        if keys[i] == "toasts" {
+            if values[i] is .Number { value: number } {
+                toasts = std.num.parse_i64(number.text) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0
+                }
+            }
+        } else if keys[i] == "expanded" {
+            if values[i] is .Bool { value: open } { expanded = .Some(open) }
+        } else if keys[i] == "keyboardMode" {
+            if values[i] is .Bool { value: held } {
+                if held { return .Unknown }
+            }
+        }
+    }
+    let .Some(open) = expanded else { return .Unknown }
+    if toasts <= 0i64 { return .Unknown }
+    if open { .Under } else { .Apart }
 }
 
 priv fn contains(x: i64, y: i64, left: i64, top: i64, width: i64, height: i64, edge: i64) -> bool {
