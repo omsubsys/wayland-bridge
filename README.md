@@ -201,6 +201,13 @@ Hyprland's layout, so the agent floats it first, tags it
 window on the workspace is fullscreen or maximized, nor a tiled window in a
 group; the stream then goes on at the window's own size.
 
+Hyprland resizes a floating window about its centre, which can put part of it
+off the screen, where presses are dropped. Once a resize has settled (a quarter
+of a second after the last one, and again a little later for a slow
+application), the agent moves a window it floated back inside what panels leave
+of its monitor, never to another one. A window too large for that area starts at
+its top left. A window that floats by itself is not moved.
+
 Floating windows can cover one another, so a button press on a covered part of a
 window the consumer has sized raises it first, but only if it has the focus and
 every window above it that overlaps it anywhere, not only at the point, is a

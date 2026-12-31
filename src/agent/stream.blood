@@ -5,6 +5,11 @@ namespace stream
 
 const FRAME_NS: u64 = 33000000
 const TICK_MS: i32 = 5
+/// How long after a resize the window is looked at to see that it is on its
+/// monitor: once the size has settled, and again for an application slow to
+/// take it. A later resize starts over, so a drag costs nothing.
+const FIT_NS: u64 = 250000000
+const REFIT_NS: u64 = 750000000
 /// Consumer packets read in one turn, and how long acting on them may take, so
 /// that frames and signals keep their turn.
 const MAX_PACKETS: u32 = 1024
@@ -39,6 +44,10 @@ priv struct Stream {
     hidden: bool
     failures: u32
     last_capture: u64
+    /// When to look at where a resized window ended up, or 0, and how many
+    /// looks are left.
+    fit_at: u64
+    fits: u8
 }
 
 /// Whether the stream goes on, has ended, or must first deliver `Destroy`.
@@ -163,6 +172,36 @@ priv fn Stream.resize(mut s: Stream, width: u32, height: u32) needs { sys.Shim, 
     let percent = s.hyprland.scale_percent(clients[index])
     s.hyprland.resize_window(s.address, hypr.unscaled(width, percent), hypr.unscaled(height, percent))?
     s.input.resized()
+    // A window that floats by itself is left where Hyprland puts it.
+    if !clients[index].floating || clients[index].tagged {
+        s.fit_at = std.sys.Clock.now() + FIT_NS
+        s.fits = 2
+    }
+}
+
+/// Bring a window the agent floated back inside its monitor. Hyprland resizes
+/// a floating window about its centre, which can leave part of it off the
+/// screen, where presses are dropped. It also moves it again when the
+/// application takes another size than it was given, so this looks afterwards.
+priv fn Stream.fit(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if s.fits == 0 { return }
+    s.fits -= 1
+    s.fit_at = if s.fits > 0 { std.sys.Clock.now() + REFIT_NS } else { 0 }
+    let clients = s.hyprland.clients()?
+    let .Some(index) = hypr.index_of(clients, s.window)? else { return }
+    s.owns(clients[index])?
+    if !clients[index].floating || !clients[index].tagged || hypr.fullscreen_beside(clients, index) { return }
+    let monitors = s.hyprland.monitors()?
+    if hypr.fitted(clients[index], monitors) is .Some((x, y)) {
+        s.hyprland.place_window(s.address, x, y)?
+    }
+}
+
+priv fn Stream.fit_last(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Clock } {
+    // Nothing is left to do about a failure.
+    if s.fit_at != 0 {
+        let _ = try s.fit()
+    }
 }
 
 /// Apply the consumer packets that have arrived, in order. Wheel steps with
@@ -273,6 +312,7 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
         s.release()
     }
     let now = std.sys.Clock.now()
+    if s.fit_at != 0 && now >= s.fit_at { s.fit()? }
     if s.consumer.negotiated && !s.consumer.paused && !s.hidden && !s.wayland.capturing() &&
         now >= s.last_capture + FRAME_NS {
         s.last_capture = now
@@ -387,6 +427,8 @@ priv fn Stream.serve(mut s: Stream, watcher: std.sys.SignalWatcher) -> Option<st
     }
     // Release whatever is still held however the stream ends.
     defer s.abandon_input()
+    // And leave no window off the screen for having ended too soon to look.
+    defer s.fit_last()
     let scratch = std.bytes.Bytes.zeroed(65536)
     let arrived = Vec.new<hypr.Event>()
     while true {
@@ -495,6 +537,8 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
         hidden: false
         failures: 0
         last_capture: 0
+        fit_at: 0
+        fits: 0
     }
     defer {
         s.board.close()

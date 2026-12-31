@@ -609,6 +609,44 @@ pub fn Hyprland.resize_window(mut h: Hyprland, address: u64, width: u64, height:
     )?
 }
 
+pub fn Hyprland.monitors(h: Hyprland) -> Vec<Monitor> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let response = h.request("j/monitors")?
+    parse_monitors(response.view_of())
+}
+
+/// Where a window `size` long at `at` belongs along one axis of an area that
+/// starts at `start` and is `length` long: where it is if it is inside, else
+/// moved in as little as will do. One too long starts where the area does.
+priv fn fitted_axis(at: i64, size: i64, start: i64, length: i64) -> i64 {
+    let end = start + length
+    // The centre says which monitor a window is on: keep it on this one.
+    if size > length { return std.num.min(start, end - 1 - size / 2) }
+    std.num.max(start, std.num.min(at, end - size))
+}
+
+/// Where to move a window so that it is inside what panels leave of its own
+/// monitor, or nothing if it can stay or the monitor is not known.
+pub fn fitted(c: Client, monitors: Vec<Monitor>) -> Option<(i64, i64)> {
+    for m in monitors {
+        if m.id != c.monitor || m.width <= 0i64 || m.height <= 0i64 { continue }
+        let left: i64 = 0
+        let top: i64 = 0
+        let right: i64 = 0
+        let bottom: i64 = 0
+        if m.reserved.len() == 4 {
+            left = m.reserved[0]
+            top = m.reserved[1]
+            right = m.reserved[2]
+            bottom = m.reserved[3]
+        }
+        let x = fitted_axis(c.x, c.width, m.x + left, m.width - left - right)
+        let y = fitted_axis(c.y, c.height, m.y + top, m.height - top - bottom)
+        if x == c.x && y == c.y { return .None }
+        return .Some((x, y))
+    }
+    .None
+}
+
 /// The scale of the client's monitor in percent. Frames are in physical pixels
 /// and everything Hyprland takes is logical. 100 when it cannot be told.
 pub fn Hyprland.scale_percent(h: Hyprland, c: Client) -> u64 needs { sys.Shim, std.os.Libc, std.sys.Clock } {
