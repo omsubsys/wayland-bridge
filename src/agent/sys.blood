@@ -7,6 +7,8 @@ pub struct Failed {
 
 pub extern service Shim {
     fn wb_send(sock: i32, data: [u8], fd: i32) -> i64 = "wb_send";
+    fn wb_recv(sock: i32, mut data: [u8], mut fds: [u8]) -> i64 = "wb_recv";
+    fn wb_pipe(mut ends: [u8]) -> i32 = "wb_pipe";
     fn wb_shm(size: u64) -> i32 = "wb_shm";
     fn wb_write_shm(fd: i32, data: [u8]) -> i32 = "wb_write_shm";
     fn wb_ignored(signal_number: i32) -> i32 = "wb_ignored";

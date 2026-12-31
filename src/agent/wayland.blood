@@ -23,6 +23,10 @@ const KEYBOARD_MANAGER: u8 = 10
 const KEYBOARD: u8 = 11
 const POINTER_MANAGER: u8 = 12
 const POINTER: u8 = 13
+const EXT_DATA_MANAGER: u8 = 14
+const WLR_DATA_MANAGER: u8 = 15
+const DATA_DEVICE: u8 = 16
+const DATA_SOURCE: u8 = 17
 
 priv fn interface_name(kind: u8) -> str {
     match kind {
@@ -39,6 +43,10 @@ priv fn interface_name(kind: u8) -> str {
         KEYBOARD => "zwp_virtual_keyboard_v1"
         POINTER_MANAGER => "zwlr_virtual_pointer_manager_v1"
         POINTER => "zwlr_virtual_pointer_v1"
+        EXT_DATA_MANAGER => "ext_data_control_manager_v1"
+        WLR_DATA_MANAGER => "zwlr_data_control_manager_v1"
+        DATA_DEVICE => "data_control_device"
+        DATA_SOURCE => "data_control_source"
         _ => "unknown"
     }
 }
@@ -47,6 +55,20 @@ priv struct Global {
     name: u32
     interface: str
     version: u32
+}
+
+/// What the clipboard protocol said. Offers are the compositor's objects, the
+/// rest are ours. ext-data-control and wlr-data-control number them alike.
+pub enum Notice {
+    Offered { offer: u32 }
+    Mime { offer: u32, mime: str }
+    /// `offer` is 0 when the clipboard was emptied.
+    Selection { offer: u32 }
+    /// An offer that is not the clipboard's: the primary selection's.
+    Discard { offer: u32 }
+    /// A client wants the text of `source` written to `fd`, ours to close.
+    Send { source: u32, fd: i32 }
+    Cancelled { source: u32 }
 }
 
 /// The capture in flight.
@@ -110,6 +132,14 @@ pub struct Session {
     priv pending: Pending
     priv completed: Option<Frame>
     priv failed: bool
+    /// Descriptors received and not yet taken by their event.
+    priv fds: Vec<i32>
+    priv data_manager: u32
+    /// The seat's data-control device, or 0 without clipboard access.
+    priv data_device: u32
+    /// The offers not yet destroyed.
+    priv offers: Vec<u32>
+    priv notices: Vec<Notice>
 }
 
 pub fn Session.closed() -> Session {
@@ -135,6 +165,11 @@ pub fn Session.closed() -> Session {
         pending: no_pending()
         completed: .None
         failed: false
+        fds: Vec.new<i32>()
+        data_manager: 0
+        data_device: 0
+        offers: Vec.new<u32>()
+        notices: Vec.new<Notice>()
     }
 }
 
@@ -146,6 +181,14 @@ pub fn Session.close(mut s: Session) needs { std.os.Libc } {
         sys.close(s.pending.memory)
         s.pending.memory = -1
     }
+    for fd in s.fds {
+        sys.close(fd)
+    }
+    s.fds.truncate(0)
+    for notice in s.notices {
+        if notice is .Send { fd, .. } { sys.close(fd) }
+    }
+    s.notices = Vec.new<Notice>()
     sys.close(s.fd)
     s.fd = -1
 }
@@ -333,6 +376,15 @@ priv fn Session.frame_event(mut s: Session, opcode: u32, body: [u8]) needs { sys
 }
 
 priv fn Session.event(mut s: Session, object: u32, opcode: u32, body: [u8]) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if object >= SERVER_IDS {
+        // Only offers are the compositor's to create. One already destroyed
+        // may still have events on the way.
+        if opcode == 0 && s.offers.contains(object) {
+            let (mime, _) = string_at(body, 0)?
+            s.notices.push(.Mime { offer: object, mime: mime.clone() })
+        }
+        return
+    }
     let kind = if object.to_u64() < s.kinds.len() { s.kinds[object.to_u64()] } else { FREE }
     if kind == CORE {
         if opcode == 0 {
@@ -352,6 +404,15 @@ priv fn Session.event(mut s: Session, object: u32, opcode: u32, body: [u8]) need
     if kind == FREE {
         fail sys.Failed { reason: "Wayland event for an unknown object" }
     }
+    // Taken before anything can ignore the event, or the next one gets it.
+    if kind == DATA_SOURCE && opcode == 0 {
+        let fd = try { Option.Some(s.fds.remove(0)?) } catch { std.NotFound { .. } => .None }
+        let .Some(fd) = fd else {
+            fail sys.Failed { reason: "clipboard request without a descriptor" }
+        }
+        s.notices.push(.Send { source: object, fd: fd })
+        return
+    }
     // Events for objects already destroyed are expected until deletion.
     if s.retired[object.to_u64()] { return }
     if kind == REGISTRY && opcode == 0 {
@@ -363,7 +424,76 @@ priv fn Session.event(mut s: Session, object: u32, opcode: u32, body: [u8]) need
         s.retire(object)
     } else if kind == FRAME && object == s.pending.frame {
         s.frame_event(opcode, body)?
+    } else if kind == DATA_DEVICE {
+        s.data_device_event(opcode, body)?
+    } else if kind == DATA_SOURCE && opcode == 1 {
+        s.notices.push(.Cancelled { source: object })
     }
+}
+
+priv fn Session.data_device_event(mut s: Session, opcode: u32, body: [u8]) fails { sys.Failed } {
+    match opcode {
+        0 => {
+            let offer = word(body, 0)?
+            if offer < SERVER_IDS {
+                fail sys.Failed { reason: "unexpected clipboard offer" }
+            }
+            s.offers.push(offer)
+            s.notices.push(.Offered { offer: offer })
+        }
+        1 => s.notices.push(.Selection { offer: word(body, 0)? })
+        // The device is finished with: the seat is gone.
+        2 => s.data_device = 0
+        // The primary selection is left alone, but its offer must be freed.
+        3 => s.notices.push(.Discard { offer: word(body, 0)? })
+        _ => ()
+    }
+}
+
+/// Whether the clipboard can be read and set.
+pub fn Session.has_clipboard(s: Session) -> bool {
+    s.data_device != 0
+}
+
+pub fn Session.take_notices(mut s: Session) -> Vec<Notice> {
+    std.mem.replace(mut s.notices, Vec.new<Notice>())
+}
+
+pub fn Session.destroy_offer(mut s: Session, offer: u32) {
+    for i in 0..s.offers.len() {
+        if s.offers[i] == offer {
+            s.request_u32s(offer, 1, [])
+            let _ = try s.offers.swap_remove(i)
+            return
+        }
+    }
+}
+
+/// Ask an offer's owner to write `mime` to `fd`, which the caller closes.
+pub fn Session.receive_offer(mut s: Session, offer: u32, mime: str, fd: i32) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    s.flush()?
+    let body = std.bytes.Bytes.new()
+    push_string(mut body, mime)
+    s.request(offer, 0, body)
+    s.send(fd)?
+}
+
+/// Put a new source offering `mimes` on the clipboard, and return it.
+pub fn Session.set_clipboard(mut s: Session, mimes: Vec<str>) -> u32 {
+    let source = s.allocate(DATA_SOURCE)
+    s.request_u32s(s.data_manager, 0, [source])
+    for mime in mimes {
+        let body = std.bytes.Bytes.new()
+        push_string(mut body, mime)
+        s.request(source, 0, body)
+    }
+    s.request_u32s(s.data_device, 0, [source])
+    source
+}
+
+pub fn Session.destroy_source(mut s: Session, source: u32) {
+    s.request_u32s(source, 1, [])
+    s.retire(source)
 }
 
 /// Handle every complete event already received.
@@ -386,11 +516,15 @@ priv fn Session.dispatch(mut s: Session) needs { sys.Shim, std.os.Libc, std.sys.
 /// Read what the compositor sent. Call only when the socket is readable.
 priv fn Session.receive(mut s: Session, mut scratch: std.bytes.Bytes) needs { sys.Shim, std.os.Libc } fails { sys.Failed } {
     let room = scratch.slice_mut(0, 65536)
-    let n = std.os.Libc.read(s.fd, mut room) catch {
-        std.os.Errno { code } => {
-            if code == sys.EINTR || sys.would_block(code) { return }
-            fail sys.os_error(code)
-        }
+    let passed = std.bytes.Bytes.zeroed(116)
+    let n = sys.Shim.wb_recv(s.fd, mut room, mut passed.slice_mut(0, 116))
+    if n < 0i64 {
+        let code = (0i64 - n).to_i32()
+        if code == sys.EINTR || sys.would_block(code) { return }
+        fail sys.os_error(code)
+    }
+    for i in 0u64..std.bytes.load_u32_le(passed.view_of(), 0).to_u64() {
+        s.fds.push(std.bytes.load_u32_le(passed.view_of(), 4 + i * 4).to_i32())
     }
     if n == 0i64 {
         fail sys.Failed { reason: "Io error: Broken pipe (os error 32)" }
@@ -447,6 +581,29 @@ priv fn Session.bind(mut s: Session, kind: u8, max_version: u32) -> u32 fails { 
     fail sys.Failed { reason: "Wayland compositor does not offer $interface" }
 }
 
+priv fn Session.offers_global(s: Session, kind: u8) -> bool {
+    let interface = interface_name(kind)
+    for i in 0..s.globals.len() {
+        if s.globals[i].interface == interface { return true }
+    }
+    false
+}
+
+/// Watch the seat's clipboard, where the compositor allows a client without a
+/// window to. Without it the stream goes on with no clipboard.
+priv fn Session.bind_clipboard(mut s: Session, seat: u32) fails { sys.Failed } {
+    let kind = if s.offers_global(EXT_DATA_MANAGER) {
+        EXT_DATA_MANAGER
+    } else if s.offers_global(WLR_DATA_MANAGER) {
+        WLR_DATA_MANAGER
+    } else {
+        return
+    }
+    s.data_manager = s.bind(kind, 1)?
+    s.data_device = s.allocate(DATA_DEVICE)
+    s.request_u32s(s.data_manager, 1, [s.data_device, seat])
+}
+
 /// Connect to the compositor socket and bind what capture needs, plus virtual
 /// input devices when `allow_input` is set.
 pub fn Session.connect(mut s: Session, path: str, allow_input: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
@@ -467,6 +624,7 @@ pub fn Session.connect(mut s: Session, path: str, allow_input: bool) needs { sys
         // No seat preference.
         s.request_u32s(pointers, 0, [0, s.pointer])
         s.send_keymap()?
+        s.bind_clipboard(seat)?
     }
     s.greet(mut scratch)?
 }
