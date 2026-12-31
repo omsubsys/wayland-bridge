@@ -1,0 +1,332 @@
+namespace clipboard
+
+// Plain-text clipboard between the consumer and Hyprland, by the rules of
+// x11-bridge's agent: consumer text becomes the clipboard, and text an app
+// copies is sent to the consumer. Pipes are never waited on. Nothing here logs.
+
+/// Offered for consumer text. STRING is Latin-1 by rights, but apps that ask
+/// for it take UTF-8, as they do from wl-copy.
+const TEXT_MIMES: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"]
+/// Marks an offer as this agent's own, followed by which of its sets it is.
+const MARKER: str = "application/x-wayland-bridge;generation="
+/// An app has this long to hand over what it copied.
+const READ_NS: u64 = 3000000000
+/// A paste that takes nothing for this long is given up.
+const WRITE_NS: u64 = 5000000000
+/// Pastes being written at once. The oldest gives way.
+const MAX_WRITERS: u64 = 16
+/// The most moved through one pipe in a turn, so that frames keep their turn.
+const CHUNK: u64 = 262144
+const UNKNOWN: u8 = 255
+
+/// An offer and the best plain-text type it has, lower being better.
+priv struct Offer {
+    id: u32
+    rank: u8
+    mime: str
+    /// The number of the set that made it, when this agent did.
+    own: Option<u64>
+}
+
+/// What a paste is served from.
+priv struct Source {
+    id: u32
+    text: std.bytes.Bytes
+}
+
+priv struct Writer {
+    fd: i32
+    data: std.bytes.Bytes
+    at: u64
+    deadline: u64
+}
+
+priv struct Reader {
+    fd: i32
+    data: std.bytes.Bytes
+    deadline: u64
+}
+
+pub struct Board {
+    priv marker: str
+    /// Sets made, and whether the latest has yet to be announced back.
+    priv sets: u64
+    priv waiting: bool
+    priv offers: Vec<Offer>
+    /// The offer that is the clipboard now, or 0.
+    priv selected: u32
+    priv sources: Vec<Source>
+    priv writers: Vec<Writer>
+    priv reader: Option<Reader>
+    /// The consumer takes clipboard text.
+    priv wanted: bool
+}
+
+pub fn Board.new(generation: u64) -> Board {
+    let marker = MARKER.clone()
+    marker.push("$generation")
+    marker.push(";set=")
+    Board {
+        marker: marker
+        sets: 0
+        waiting: false
+        offers: Vec.new<Offer>()
+        selected: 0
+        sources: Vec.new<Source>()
+        writers: Vec.new<Writer>()
+        reader: .None
+        wanted: false
+    }
+}
+
+/// How good a MIME type is for reading text, `UNKNOWN` if it is not one.
+priv fn rank(mime: str) -> u8 {
+    let lower = std.text.ascii_lower_str(mime)
+    if lower == "text/plain;charset=utf-8" {
+        0
+    } else if mime == "UTF8_STRING" {
+        1
+    } else if lower == "text/plain" {
+        2
+    } else if mime == "TEXT" {
+        3
+    } else {
+        UNKNOWN
+    }
+}
+
+/// Make consumer text the clipboard. The request is only queued, ahead of any
+/// input that follows it, so a paste that follows finds this text.
+pub fn Board.set(mut b: Board, mut w: wayland.Session, text: str) needs { std.os.Libc } {
+    if !w.has_clipboard() { return }
+    // Whatever was being read is older than this.
+    b.abandon_read()
+    b.sets += 1
+    b.waiting = true
+    let mimes = Vec.new<str>()
+    for mime in TEXT_MIMES {
+        mimes.push(mime.clone())
+    }
+    let marker = b.marker.clone()
+    let number = b.sets
+    marker.push("$number")
+    mimes.push(marker)
+    let id = w.set_clipboard(mimes)
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    b.sources.push(Source { id: id, text: data })
+}
+
+/// Handle what the compositor said and move what the pipes will take. Returns
+/// text an app copied, once all of it has been read.
+pub fn Board.serve(mut b: Board, mut w: wayland.Session, wanted: bool) -> Option<str> needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    let joined = wanted && !b.wanted
+    b.wanted = wanted
+    let changed = false
+    for notice in w.take_notices() {
+        match notice {
+            .Offered { offer } => b.offers.push(Offer { id: offer, rank: UNKNOWN, mime: "", own: .None })
+            .Mime { offer, mime } => b.describe(offer, mime)
+            .Selection { offer } => {
+                if b.select(mut w, offer) { changed = true }
+            }
+            .Discard { offer } => b.discard(mut w, offer)
+            .Send { source, fd } => b.paste(source, fd)
+            .Cancelled { source } => b.cancel(mut w, source)
+        }
+    }
+    // A consumer that has just joined is told what is already there.
+    if changed || joined {
+        b.abandon_read()
+        if wanted { b.start_read(mut w)? }
+    }
+    b.write()
+    b.read()
+}
+
+priv fn Board.describe(mut b: Board, id: u32, mime: str) {
+    for i in 0..b.offers.len() {
+        if b.offers[i].id != id { continue }
+        if mime.starts_with(MARKER) {
+            if mime.starts_with(b.marker) {
+                b.offers[i].own = .Some(std.text.parse_u64(mime[b.marker.len()..]) ?? 0)
+            }
+        } else if rank(mime) < b.offers[i].rank {
+            b.offers[i].rank = rank(mime)
+            b.offers[i].mime = mime.clone()
+        }
+    }
+}
+
+/// The clipboard changed hands. True when an app's copy replaced what was
+/// there, which makes a read in hand stale.
+priv fn Board.select(mut b: Board, mut w: wayland.Session, id: u32) -> bool {
+    let own: Option<u64> = .None
+    let i: u64 = 0
+    while i < b.offers.len() {
+        if b.offers[i].id == id {
+            own = b.offers[i].own
+            i += 1
+        } else {
+            w.destroy_offer(b.offers[i].id)
+            let _ = try b.offers.remove(i)
+        }
+    }
+    b.selected = id
+    if own is .Some(set) {
+        if set == b.sets { b.waiting = false }
+        return false
+    }
+    // Until the latest set is announced, what arrives was copied before it.
+    !b.waiting
+}
+
+priv fn Board.discard(mut b: Board, mut w: wayland.Session, id: u32) {
+    for i in 0..b.offers.len() {
+        if b.offers[i].id == id {
+            w.destroy_offer(id)
+            let _ = try b.offers.remove(i)
+            return
+        }
+    }
+}
+
+priv fn Board.start_read(mut b: Board, mut w: wayland.Session) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if b.waiting { return }
+    for i in 0..b.offers.len() {
+        if b.offers[i].id != b.selected || b.offers[i].rank == UNKNOWN || b.offers[i].own.is_some() { continue }
+        let ends = std.bytes.Bytes.zeroed(8)
+        let status = sys.Shim.wb_pipe(mut ends.slice_mut(0, 8))
+        if status < 0 {
+            fail sys.os_error(0 - status)
+        }
+        let reading = std.bytes.load_u32_le(ends.view_of(), 0).to_i32()
+        let writing = std.bytes.load_u32_le(ends.view_of(), 4).to_i32()
+        defer sys.close(writing)
+        b.reader = .Some(Reader { fd: reading, data: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + READ_NS })
+        w.receive_offer(b.offers[i].id, b.offers[i].mime, writing)?
+        return
+    }
+}
+
+priv fn Board.abandon_read(mut b: Board) needs { std.os.Libc } {
+    if std.mem.take(mut b.reader) is .Some(reader) {
+        sys.close(reader.fd)
+    }
+}
+
+/// Read what has arrived. Text over the limit, text that is not UTF-8 and a
+/// source that does not finish in time are dropped. So is no text at all, which
+/// a source that died would give.
+priv fn Board.read(mut b: Board) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let .Some(reader) = std.mem.take(mut b.reader) else { return .None }
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    let moved: u64 = 0
+    while moved < CHUNK {
+        let room = scratch.slice_mut(0, 65536)
+        let count = std.os.Libc.read(reader.fd, mut room) catch {
+            std.os.Errno { code } => {
+                if code == sys.EINTR { continue }
+                if sys.would_block(code) { break }
+                sys.close(reader.fd)
+                return .None
+            }
+        }
+        if count == 0i64 {
+            sys.close(reader.fd)
+            if reader.data.len() == 0 { return .None }
+            let text = try { Option.Some(std.text.from_utf8_slice(reader.data.view_of())?) } catch {
+                std.Malformed { .. } => .None
+            }
+            return text
+        }
+        reader.data.push_bytes(scratch.view_range(0, count.to_u64()))
+        moved += count.to_u64()
+        if reader.data.len() > protocol.MAX_CLIPBOARD {
+            sys.close(reader.fd)
+            return .None
+        }
+    }
+    if std.sys.Clock.now() >= reader.deadline {
+        sys.close(reader.fd)
+    } else {
+        b.reader = .Some(reader)
+    }
+    .None
+}
+
+/// Begin writing a source's text to a pasting app.
+priv fn Board.paste(mut b: Board, source: u32, fd: i32) needs { std.os.Libc, std.sys.Clock } {
+    try { std.os.fcntl_nonblocking(fd, true)? } catch {
+        std.os.Errno { .. } => {
+            sys.close(fd)
+            return
+        }
+    }
+    for i in 0..b.sources.len() {
+        if b.sources[i].id != source { continue }
+        if b.writers.len() >= MAX_WRITERS {
+            sys.close(b.writers[0].fd)
+            let _ = try b.writers.remove(0)
+        }
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(b.sources[i].text.view_of())
+        b.writers.push(Writer { fd: fd, data: data, at: 0, deadline: std.sys.Clock.now() + WRITE_NS })
+        return
+    }
+    sys.close(fd)
+}
+
+/// Feed each paste what it will take. SIGPIPE is ignored, so one that goes away
+/// is an error here.
+priv fn Board.write(mut b: Board) needs { std.os.Libc, std.sys.Clock } {
+    let i: u64 = 0
+    while i < b.writers.len() {
+        let moved: u64 = 0
+        let done = false
+        while moved < CHUNK {
+            let at = b.writers[i].at
+            let length = b.writers[i].data.len()
+            if at >= length {
+                done = true
+                break
+            }
+            let end = std.num.min(length, at + 65536)
+            let written = std.os.Libc.write(b.writers[i].fd, b.writers[i].data.view_range(at, end)) catch {
+                std.os.Errno { code } => {
+                    if code == sys.EINTR { continue }
+                    done = !sys.would_block(code)
+                    break
+                }
+            }
+            b.writers[i].at += written.to_u64()
+            b.writers[i].deadline = std.sys.Clock.now() + WRITE_NS
+            moved += written.to_u64()
+        }
+        if done || std.sys.Clock.now() >= b.writers[i].deadline {
+            sys.close(b.writers[i].fd)
+            let _ = try b.writers.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn Board.cancel(mut b: Board, mut w: wayland.Session, source: u32) {
+    for i in 0..b.sources.len() {
+        if b.sources[i].id == source {
+            w.destroy_source(source)
+            let _ = try b.sources.remove(i)
+            return
+        }
+    }
+}
+
+/// Close the pipes. The clipboard empties with the Wayland connection.
+pub fn Board.close(mut b: Board) needs { std.os.Libc } {
+    b.abandon_read()
+    for i in 0..b.writers.len() {
+        sys.close(b.writers[i].fd)
+    }
+    b.writers = Vec.new<Writer>()
+}

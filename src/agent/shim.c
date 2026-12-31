@@ -3,6 +3,7 @@
 // failure.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -44,6 +45,60 @@ int64_t wb_send(int32_t sock, const uint8_t *data, size_t len, int32_t fd) {
         sent = sendmsg(sock, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
     } while (sent < 0 && errno == EINTR);
     return sent < 0 ? -errno : sent;
+}
+
+// Read what is waiting, with any descriptors passed alongside. `fds` is given
+// their count and then each, as native 32-bit integers.
+int64_t wb_recv(int32_t sock, uint8_t *data, size_t len, uint8_t *fds, size_t room) {
+    struct iovec part = {.iov_base = data, .iov_len = len};
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(int) * 28)];
+    } control;
+    struct msghdr message = {
+        .msg_iov = &part,
+        .msg_iovlen = 1,
+        .msg_control = control.bytes,
+        .msg_controllen = sizeof(control.bytes),
+    };
+    int flags = 0;
+#ifdef MSG_CMSG_CLOEXEC
+    flags |= MSG_CMSG_CLOEXEC;
+#endif
+    ssize_t received = recvmsg(sock, &message, flags);
+    if (received < 0) return -errno;
+    int32_t count = 0;
+    for (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header;
+         header = CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS) continue;
+        size_t passed = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < passed; i++) {
+            int descriptor;
+            memcpy(&descriptor, CMSG_DATA(header) + i * sizeof(int), sizeof(int));
+            if ((size_t)(count + 2) * 4 > room) {
+                close(descriptor);
+                continue;
+            }
+            count++;
+            memcpy(fds + count * 4, &descriptor, 4);
+        }
+    }
+    memcpy(fds, &count, 4);
+    return received;
+}
+
+// A pipe, neither end inherited: the reading end, which does not block, then
+// the writing end, as native 32-bit integers.
+int32_t wb_pipe(uint8_t *out, size_t len) {
+    int ends[2];
+    if (len < 8) return -EINVAL;
+    if (pipe(ends) < 0) return -errno;
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[0], F_SETFL, O_NONBLOCK);
+    memcpy(out, &ends[0], 4);
+    memcpy(out + 4, &ends[1], 4);
+    return 0;
 }
 
 // An anonymous shared-memory file of `size` bytes.
