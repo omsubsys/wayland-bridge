@@ -98,9 +98,34 @@ transport. Applications survive disconnect.
 
 Malformed messages, stale identities, unsupported directions and rejected
 input terminate the transport and release held input. Text is limited to 4096
-bytes; packets are limited to 32 MiB, consumer payloads to 1 MiB. Clipboard is
-not offered by this agent (the v1 protocol retains the wire message for
-compatibility with `x11-bridge`).
+bytes; packets are limited to 32 MiB, consumer payloads to 1 MiB.
+
+## Clipboard
+
+With `--allow-input`, the agent offers plain-text clipboard sharing when
+Hyprland has `ext_data_control_manager_v1` or `zwlr_data_control_manager_v1`,
+which need no focused window. A view-only stream gets none. The behaviour and
+the wire messages are `x11-bridge`'s:
+
+- Text from the consumer becomes the Wayland clipboard before any input that
+  follows it, so a paste key sent after it finds it.
+- Text an app copies is sent to the consumer, as is what was on the clipboard
+  when the consumer connected.
+- Only UTF-8 of up to 1 MiB is carried: no images or rich text, and the primary
+  selection is left alone. Larger text is not sent on, and larger consumer text
+  ends the stream. An app has 3 seconds to hand over what it copied.
+- Unlike `x11-bridge`, an app's empty text is not sent on, since a source that
+  died gives the same.
+
+The clipboard belongs to the whole desktop. Every stream on it is told of each
+copy, a consumer's included, and X11 apps see it through Hyprland's XWayland
+sync. A copy marked as a password manager's secret is sent on like any other, as
+`x11-bridge` does.
+
+The consumer's text is offered for as long as the agent runs. Hyprland empties
+the clipboard when the agent exits, however it exits. Omarchy's shell then puts
+back the last text it recorded, and its clipboard history keeps what consumers
+send.
 
 ## Input
 
@@ -201,7 +226,8 @@ rendering and real client windows: captured pixels, typed text, keysyms,
 clicks, scrolling, windows covered by another window or a panel, on a hidden
 workspace or holding a pointer lock, Omarchy-shaped shell layers, release on EOF
 and `SIGTERM`,
-resize, title and close, and whole and fractional monitor scales.
+resize, title and close, and whole and fractional monitor scales. It does not
+cover the clipboard, which the mock tests do.
 
 Not yet covered: a physical Omarchy desktop, with GPU capture formats, its
 configuration and its latency. To check one, in an Omarchy terminal:
