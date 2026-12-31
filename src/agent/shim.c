@@ -4,21 +4,27 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+
+extern char **environ;
 
 // Send what of `data` fits without waiting, attaching `fd` to the first byte
 // unless it is negative.
@@ -146,6 +152,63 @@ void wb_raise(int32_t signal_number) {
     sigprocmask(SIG_UNBLOCK, &set, NULL);
     raise(signal_number);
     _exit(128 + signal_number);
+}
+
+// Run `qs ipc --pid PID call notifications probe` and copy what it prints, at
+// most `len` bytes, into `out`. Returns how much, or a negated errno. The child
+// is killed if it has not finished within `timeout_ms`. Its input, output and
+// errors are kept from the agent's own, which carry the stream.
+int64_t wb_shell_probe(int32_t pid, uint8_t *out, size_t len, int32_t timeout_ms) {
+    int ends[2];
+#ifdef __linux__
+    if (pipe2(ends, O_CLOEXEC) < 0) return -errno;
+#else
+    if (pipe(ends) < 0) return -errno;
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+#endif
+    char number[16];
+    snprintf(number, sizeof(number), "%d", pid);
+    char *argv[] = {"qs", "ipc", "--pid", number, "call", "notifications", "probe", NULL};
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+    pid_t child;
+    int error = posix_spawnp(&child, "qs", &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[1]);
+    if (error != 0) {
+        close(ends[0]);
+        return -error;
+    }
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    size_t done = 0;
+    int finished = 0;
+    while (done < len) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t left = timeout_ms - ((int64_t)(now.tv_sec - start.tv_sec) * 1000 +
+                                     (now.tv_nsec - start.tv_nsec) / 1000000);
+        if (left <= 0) break;
+        struct pollfd ready = {.fd = ends[0], .events = POLLIN};
+        int polled = poll(&ready, 1, (int)left);
+        if (polled < 0 && errno == EINTR) continue;
+        if (polled <= 0) break;
+        ssize_t n = read(ends[0], out + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            finished = n == 0;
+            break;
+        }
+        done += (size_t)n;
+    }
+    close(ends[0]);
+    if (!finished) kill(child, SIGKILL);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+    }
+    return finished ? (int64_t)done : -ETIMEDOUT;
 }
 
 // The C library's wording for an errno value, without a terminator.

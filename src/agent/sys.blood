@@ -14,6 +14,7 @@ pub extern service Shim {
     fn wb_ignored(signal_number: i32) -> i32 = "wb_ignored";
     fn wb_raise(signal_number: i32) = "wb_raise";
     fn wb_strerror(code: i32, mut out: [u8]) -> u64 = "wb_strerror";
+    fn wb_shell_probe(pid: i32, mut out: [u8], timeout_ms: i32) -> i64 = "wb_shell_probe";
     // The marks of streamed windows: see streamed.c.
     fn bridge_mark_hold(runtime: [u8], instance: [u8], address: u64) -> i32 = "bridge_mark_hold";
     fn bridge_mark_live(runtime: [u8], instance: [u8], address: u64) -> i32 = "bridge_mark_live";
@@ -38,6 +39,19 @@ pub fn os_error(code: i32) -> Failed needs { Shim } {
     let n = Shim.wb_strerror(code, mut text.slice_mut(0, 160))
     let message = std.text.from_utf8_lossy(text.view_range(0, n))
     Failed { reason: "$message (os error $code)" }
+}
+
+/// How long the Omarchy shell has to say where the pointer is.
+const PROBE_MS: i32 = 250
+
+/// What the Omarchy shell, process `pid`, says of its notifications, or nothing
+/// if it did not answer.
+pub fn shell_probe(pid: i32) -> Option<std.bytes.Bytes> needs { Shim } {
+    let reply = std.bytes.Bytes.zeroed(8192)
+    let n = Shim.wb_shell_probe(pid, mut reply.slice_mut(0, 8192), PROBE_MS)
+    if n <= 0i64 || n >= 8192i64 { return .None }
+    reply.truncate(n.to_u64())
+    .Some(move reply)
 }
 
 pub fn connect_unix(path: str) -> i32 needs { Shim, std.os.Libc } fails { Failed } {
