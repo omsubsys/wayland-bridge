@@ -35,6 +35,7 @@ priv struct Stream {
     address: u64
     window: u32
     title: str
+    board: clipboard.Board
     hidden: bool
     failures: u32
     last_capture: u64
@@ -92,6 +93,11 @@ priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs 
             return true
         }
         .Resize { width, height } => s.resize(width, height)?
+        .Copy(text) => {
+            // Guest text still waiting is older than this.
+            s.out.drop_text()
+            s.board.set(mut s.wayland, text)
+        }
         .Inject(event) => if s.allow_input {
             try { s.input.apply(mut s.hyprland, mut s.wayland, event)? } catch {
                 sys.Failed { reason } => {
@@ -274,6 +280,7 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
         if !(step is .Go) { return step }
         s.wayland.start_capture(s.window)
     }
+    s.share_clipboard()?
     s.wayland.flush()?
 
     let reading: i32 = if !s.eof && s.inbox.len() < MAX_INBOX { STDIN } else { -1 }
@@ -326,6 +333,15 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
         frame.discard()
     }
     .Go
+}
+
+/// Serve those pasting on this side, and send on what an app copied.
+priv fn Stream.share_clipboard(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
+    if s.board.serve(mut s.wayland, s.consumer.clipboard_allowed())? is .Some(text) {
+        let update = std.bytes.Bytes.new()
+        transport.encode(s.consumer.generation, transport.WINDOW, .Clipboard(text.clone()), mut update)?
+        s.out.publish_text(update)
+    }
 }
 
 /// Queue a Window and Frame pair. The frame header is written here so that the
@@ -436,8 +452,10 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
     let window = target.id()?
     let session = wayland.Session.closed()
     session.connect(display, allow_input)?
+    // A view-only stream is given no clipboard: it was not bound.
+    let sharing = if session.has_clipboard() { protocol.CAP_CLIPBOARD } else { 0u32 }
     let offered = if allow_input {
-        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE
+        protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_RESIZE | sharing
     } else {
         protocol.CAP_CAPTURE
     }
@@ -469,11 +487,13 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
         address: address
         window: window
         title: transport.bounded_title(target.title.clone())
+        board: clipboard.Board.new(generation)
         hidden: false
         failures: 0
         last_capture: 0
     }
     defer {
+        s.board.close()
         s.events.close()
         if s.allow_input {
             s.wayland.settle()

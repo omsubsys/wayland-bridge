@@ -14,6 +14,8 @@ pub enum Command {
     Release
     Resize { width: u32, height: u32 }
     Inject(protocol.Input)
+    /// Text for the clipboard.
+    Copy(str)
 }
 
 pub struct Consumer {
@@ -26,6 +28,10 @@ pub struct Consumer {
 
 pub fn Consumer.new(generation: u64, offered: u32) -> Consumer {
     Consumer { generation: generation, offered: offered, accepted: 0, negotiated: false, paused: false }
+}
+
+pub fn Consumer.clipboard_allowed(c: Consumer) -> bool {
+    c.negotiated && (c.accepted & protocol.CAP_CLIPBOARD) != 0
 }
 
 pub fn Consumer.input_allowed(c: Consumer) -> bool {
@@ -76,6 +82,7 @@ pub fn Consumer.receive(mut c: Consumer, packet: protocol.Packet) -> Command fai
         }
         .Input(input) if (c.accepted & protocol.CAP_INPUT) != 0 && (!c.paused || input is .ReleaseAll) =>
             .Inject(input)
+        .Clipboard(text) if (c.accepted & protocol.CAP_CLIPBOARD) != 0 => .Copy(text.clone())
         _ => fail refused("invalid consumer message or unavailable capability")
     }
 }
@@ -117,10 +124,12 @@ pub struct Outbox {
     /// Whether `current` and `queued` are frames, which Pause discards.
     priv current_frame: bool
     priv queued_frame: bool
+    /// Clipboard text, which frames must not replace. It goes ahead of them.
+    priv text: Option<std.bytes.Bytes>
 }
 
 pub fn Outbox.new(move first: std.bytes.Bytes) -> Outbox {
-    Outbox { current: first, sent: 0, queued: .None, current_frame: false, queued_frame: false }
+    Outbox { current: first, sent: 0, queued: .None, current_frame: false, queued_frame: false, text: .None }
 }
 
 pub fn Outbox.publish(mut o: Outbox, move update: std.bytes.Bytes) {
@@ -131,6 +140,16 @@ pub fn Outbox.publish(mut o: Outbox, move update: std.bytes.Bytes) {
 pub fn Outbox.publish_frame(mut o: Outbox, move update: std.bytes.Bytes) {
     o.queued = .Some(update)
     o.queued_frame = true
+}
+
+/// Queue clipboard text, replacing any not yet begun.
+pub fn Outbox.publish_text(mut o: Outbox, move update: std.bytes.Bytes) {
+    o.text = .Some(update)
+}
+
+/// Forget clipboard text not yet begun: the consumer has copied since.
+pub fn Outbox.drop_text(mut o: Outbox) {
+    o.text = .None
 }
 
 /// Drop the frames not yet begun. One partly written has to be finished.
@@ -146,13 +165,17 @@ pub fn Outbox.discard_frames(mut o: Outbox) {
 }
 
 pub fn Outbox.pending(o: Outbox) -> bool {
-    o.sent < o.current.len() || o.queued.is_some()
+    o.sent < o.current.len() || o.text.is_some() || o.queued.is_some()
 }
 
 /// The bytes to write next, or nothing.
 pub fn Outbox.next(mut o: Outbox) -> [u8] {
     if o.sent == o.current.len() {
-        if std.mem.take(mut o.queued) is .Some(update) {
+        if std.mem.take(mut o.text) is .Some(update) {
+            o.current = update
+            o.sent = 0
+            o.current_frame = false
+        } else if std.mem.take(mut o.queued) is .Some(update) {
             o.current = update
             o.sent = 0
             o.current_frame = o.queued_frame
