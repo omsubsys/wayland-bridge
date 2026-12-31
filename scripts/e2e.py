@@ -674,6 +674,12 @@ def pointed(fixture, x=5, y=6, **options):
     return stream
 
 
+def looked():
+    """Wait out the agent's two looks at a window after resizing it, `settled`'s
+    markers included, so that they are not counted as input's requests."""
+    time.sleep(1.2)
+
+
 def scroll(stream):
     stream.button(4, True)
     stream.button(4, False)
@@ -1025,6 +1031,7 @@ def input_where_the_pointer_is_takes_one_request(fixture):
     stream = focused(fixture)
     for send, done in ((scroll, lambda: axes(fixture)), (click, lambda: len(fixture.wayland.buttons()) == 2)):
         settled(fixture, stream)
+        looked()
         start = len(fixture.hypr.log)
         send(stream)
         until(done, send.__name__)
@@ -1054,6 +1061,7 @@ def queued_wheel_steps_share_a_look(fixture):
 def a_long_scroll_leaves_frames_and_keys_flowing(fixture):
     stream = focused(fixture)
     settled(fixture, stream)
+    looked()
     fixture.hypr.delay = 0.005
 
     def captured():
@@ -1656,6 +1664,76 @@ def fullscreen_windows_and_tiled_groups_are_not_resized(fixture):
     # Fullscreen on another workspace changes nothing.
     assert resized(fixture.agent, [client(), client(fullscreen=2, workspace={"name": "2"}, **other)]) == FLOAT + [SIZE]
 
+
+# A 500 by 400 monitor. The mock leaves a resized window where it was, so one at
+# 100,200 sticks out once it is 450 wide or 250 high.
+SMALL = json.dumps([{"id": 0, "x": 0, "y": 0, "width": 500, "height": 400, "scale": 1,
+                     "reserved": [0, 26, 0, 0]}]).encode()
+
+
+def moves(fixture):
+    return [d for d in fixture.hypr.dispatches() if d.startswith("movewindowpixel")]
+
+
+def sized(fixture, window=None, lua=False):
+    """A focused stream of a window on a small monitor."""
+    fixture.hypr.replies["j/monitors"] = SMALL
+    fixture.hypr.clients, fixture.hypr.lua = [window or client()], lua
+    fixture.hypr.active = ADDRESS
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    return stream
+
+
+@test
+def a_window_resized_off_its_monitor_is_moved_back_once_the_size_settles(fixture):
+    stream = sized(fixture)
+    for width in range(410, 480, 10):
+        stream.resize(width, 80)
+        time.sleep(0.03)
+    assert moves(fixture) == [], "moved during the drag"
+    until(lambda: moves(fixture), "the move")
+    time.sleep(1.2)
+    assert moves(fixture) == ["movewindowpixel exact 30 200,address:0x12345678"], moves(fixture)
+
+
+@test
+def a_window_that_takes_another_size_late_is_still_brought_back(fixture):
+    stream = sized(fixture)
+    stream.resize(120, 80)
+    time.sleep(0.5)
+    assert moves(fixture) == [], "it fitted"
+    fixture.hypr.clients[0]["size"] = [480, 80]
+    until(lambda: moves(fixture) == ["movewindowpixel exact 20 200,address:0x12345678"], "the second look")
+
+
+@test
+def a_stream_that_ends_right_after_a_resize_leaves_the_window_on_screen(fixture):
+    stream = sized(fixture)
+    stream.resize(450, 80)
+    stream.eof()
+    assert stream.wait() == (0, "")
+    assert moves(fixture) == ["movewindowpixel exact 50 200,address:0x12345678"], moves(fixture)
+
+
+@test
+def a_window_is_moved_with_a_lua_dispatch_too(fixture):
+    stream = sized(fixture, lua=True)
+    stream.resize(450, 80)
+    until(lambda: any("window.move({x = 50, y = 200" in d for d in fixture.hypr.dispatches()), "the move")
+
+
+@test
+def only_a_window_the_agent_floated_is_moved(fixture):
+    for window in (client(floating=True), client(fullscreen=2, floating=True, tags=[FLOATED])):
+        with Fixture(fixture.agent) as other:
+            stream = sized(other, window)
+            stream.resize(450, 80)
+            time.sleep(1.3)
+            assert moves(other) == [], (window, moves(other))
+    stream = sized(fixture, client(floating=True, tags=[FLOATED]))
+    stream.resize(450, 80)
+    until(lambda: moves(fixture), "one tagged before")
 
 def pressed_over(agent, above, focus_moves=True, layers=None, beside=()):
     """Press where `above` covers a sized window; returns (dispatches, buttons)."""
