@@ -767,6 +767,26 @@ def floats_a_tiled_window_to_resize_it(windows):
 
 
 @check
+def keeps_a_window_it_floated_on_the_monitor(windows):
+    windows.terminal()
+    window, _ = windows.open(["foot", "sh", "-c", "sleep 60"], lambda: True)
+    assert not window["floating"], window
+    agent = Agent(window).ready()
+    # Floating it and then growing it about its centre puts it over an edge.
+    for width, height in ((500, 320), (1100, 600), (400, 300), (1200, 650)):
+        agent.send(RESIZE, struct.pack("<II", width, height))
+
+        def on_screen():
+            found = find(window["address"])
+            return found["size"] == [width, height] and all(
+                0 <= at and at + size <= room for at, size, room in zip(found["at"], found["size"], (1280, 720)))
+
+        until(lambda: on_screen() or agent.process.poll() is not None, f"{width} by {height} on the monitor")
+        alive(agent)
+    agent.stop()
+
+
+@check
 def a_click_reaches_a_sized_window_under_another(windows):
     window, log = windows.viewer()
     other, _ = windows.terminal()
