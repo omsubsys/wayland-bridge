@@ -1761,6 +1761,240 @@ def a_closed_window_releases_held_input(fixture):
 
 # The whole run takes well under this. A test stuck writing to an agent that has
 # stopped reading would otherwise never return.
+
+
+# Clipboard. The mock compositor gains data-control only where a test asks.
+LIMIT_TEXT = 1048576
+
+
+def sharing(fixture, protocol=EXT_CLIPBOARD, **options):
+    """An input stream that has accepted the clipboard."""
+    if (protocol, 1) not in fixture.wayland.globals:
+        fixture.wayland.globals.append((protocol, 1))
+    stream = fixture.stream(allow_input=True, handshake=False, **options)
+    assert stream.capabilities == CAPTURE | CAN_INPUT | CAN_RESIZE | CAN_CLIPBOARD
+    stream.handshake(stream.capabilities)
+    stream.expect(FRAME)
+    return stream
+
+
+def take(fixture, stream, text):
+    """Send consumer text and wait until it is the clipboard."""
+    before = len(fixture.wayland.requests(name="set_selection"))
+    stream.send(CLIPBOARD, text)
+    until(lambda: len(fixture.wayland.requests(name="set_selection")) > before, "selection")
+
+
+def read_all(fd, timeout=5):
+    out, deadline = bytearray(), time.monotonic() + timeout
+    while True:
+        assert select.select([fd], [], [], max(0, deadline - time.monotonic()))[0], "paste stalled"
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            os.close(fd)
+            return bytes(out)
+        out += chunk
+
+
+def clips_until(fixture, stream, text):
+    """Copy `text` last: every clipboard message up to the one carrying it."""
+    fixture.wayland.copy(text)
+    got = []
+    while not got or got[-1] != text:
+        got.append(stream.expect(CLIPBOARD)[3])
+    return got
+
+
+@test
+def clipboard_is_offered_only_to_input_streams_with_data_control(fixture):
+    stream = fixture.stream(allow_input=True, handshake=False)
+    assert not stream.capabilities & CAN_CLIPBOARD
+    stream.stop()
+    fixture.wayland.globals.append((EXT_CLIPBOARD, 1))
+    fixture.wayland.copy(b"not for a viewer")
+    stream = fixture.stream()
+    assert stream.capabilities == CAPTURE
+    stream.expect(FRAME)
+    assert fixture.wayland.requests(name="get_data_device") == []
+    stream.send(CLIPBOARD, b"refused")
+    status, err = stream.wait()
+    assert status == 1 and "unavailable capability" in err, (status, err)
+    assert fixture.wayland.requests(name="set_selection") == []
+
+
+@test
+def clipboard_text_from_a_consumer_that_refused_it_ends_the_stream(fixture):
+    fixture.wayland.globals.append((EXT_CLIPBOARD, 1))
+    fixture.wayland.copy(b"kept here")
+    stream = fixture.stream(allow_input=True)  # accepts input and resize only
+    stream.expect(FRAME)
+    stream.expect(FRAME)
+    assert not [p for p in stream.seen if p[0] == CLIPBOARD]
+    assert fixture.wayland.requests(name="receive") == []
+    stream.send(CLIPBOARD, b"refused")
+    status, _ = stream.wait()
+    assert status == 1
+
+
+@test
+def consumer_text_is_the_clipboard_before_the_keys_that_paste_it(fixture):
+    fixture.hypr.active = ADDRESS
+    stream = sharing(fixture)
+    text = "héllo ✓\nsecond\tline".encode()
+    stream.write(packet(CLIPBOARD, stream.generation, 1, text)
+                 + packet(INPUT, stream.generation, 1, struct.pack("<BBI", 2, 1, A))
+                 + packet(INPUT, stream.generation, 1, struct.pack("<BBI", 2, 0, A)))
+    until(lambda: (KEY_A, 0) in fixture.wayland.keys(), "paste key")
+    order = [name for _, name, _ in fixture.wayland.log if name in ("set_selection", "key")]
+    assert order == ["set_selection", "key", "key"], order
+    for mime in ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"):
+        assert read_all(fixture.wayland.paste(mime)) == text, mime
+    # Its own selection is not sent back.
+    assert clips_until(fixture, stream, b"from the guest") == [b"from the guest"]
+
+
+@test
+def twenty_values_in_a_row_are_each_pasted_and_an_empty_one_too(fixture):
+    stream = sharing(fixture)
+    for text in [b"value %d" % n for n in range(20)] + [b""]:
+        take(fixture, stream, text)
+        assert read_all(fixture.wayland.paste()) == text
+
+
+@test
+def what_an_app_copies_reaches_the_consumer(fixture):
+    fixture.wayland.copy("copied before".encode())
+    stream = sharing(fixture)
+    # It went ahead of the first frame, or follows.
+    early = [p[3] for p in stream.seen if p[0] == CLIPBOARD]
+    assert (early or [stream.expect(CLIPBOARD)[3]]) == [b"copied before"]
+    for n in range(20):
+        fixture.wayland.copy(b"guest %d" % n)
+        assert stream.expect(CLIPBOARD)[3] == b"guest %d" % n
+    # The best of the offered types is asked for, and the primary selection never.
+    fixture.wayland.copy(b"selected", primary=True)
+    fixture.wayland.copy(b"typed", ("text/html", "TEXT", "text/plain", "UTF8_STRING", "text/plain;charset=UTF-8"))
+    assert stream.expect(CLIPBOARD)[3] == b"typed"
+    assert fixture.wayland.requests(name="receive")[-1][2][0] == "text/plain;charset=UTF-8"
+    until(lambda: fixture.wayland.alive("ext_data_control_offer_v1") == 1, "old offers destroyed")
+
+
+@test
+def only_whole_bounded_utf8_text_is_sent_on(fixture):
+    stream = sharing(fixture)
+    whole = b"x" * (LIMIT_TEXT - 2) + "é".encode()
+    fixture.wayland.copy(whole)
+    assert stream.expect(CLIPBOARD)[3] == whole
+    for data, mimes in ((whole + b"x", ("UTF8_STRING",)), (b"\xff\xfe", ("text/plain",)), (b"", ("TEXT",)),
+                        (b"<p>", ("text/html",))):
+        fixture.wayland.copy(data, mimes)
+        time.sleep(0.1)
+    assert clips_until(fixture, stream, b"after") == [b"after"]
+
+
+@test
+def a_source_that_stalls_or_never_ends_holds_nothing_up(fixture):
+    stream = sharing(fixture)
+    kept = []
+    fixture.wayland.copy(lambda mime, fd: kept.append(fd))
+    until(lambda: kept, "request for the text")
+    # Frames go on, and a later copy takes its place.
+    for _ in range(5):
+        stream.expect(FRAME, timeout=1)
+    assert clips_until(fixture, stream, b"newer") == [b"newer"]
+    os.close(kept[0])
+
+    def endless(mime, fd):
+        def run():
+            try:
+                while True:
+                    os.write(fd, b"y" * 65536)
+            except OSError:
+                os.close(fd)
+                kept.append("closed")
+        threading.Thread(target=run, daemon=True).start()
+    fixture.wayland.copy(endless)
+    until(lambda: kept[-1] == "closed", "the endless source cut off")
+    assert clips_until(fixture, stream, b"still here") == [b"still here"]
+
+
+@alone
+@test
+def a_stalled_source_is_given_up(fixture):
+    stream = sharing(fixture)
+    kept = []
+    fixture.wayland.copy(lambda mime, fd: kept.append(fd))
+    until(lambda: kept, "request for the text")
+    started = time.monotonic()
+    poller = select.poll()
+    poller.register(kept[0], 0)
+    assert poller.poll(8000), "the pipe stayed open"
+    assert 2 < time.monotonic() - started < 6
+    os.close(kept[0])
+    assert clips_until(fixture, stream, b"later") == [b"later"]
+
+
+@test
+def a_paste_nobody_reads_holds_nothing_up(fixture):
+    stream = sharing(fixture)
+    text = b"z" * LIMIT_TEXT
+    take(fixture, stream, text)
+    stuck = [fixture.wayland.paste() for _ in range(20)]
+    for _ in range(5):
+        stream.expect(FRAME, timeout=1)
+    assert read_all(fixture.wayland.paste()) == text
+    os.close(fixture.wayland.paste())  # gone before anything is written
+    os.close(stuck.pop())
+    assert read_all(fixture.wayland.paste()) == text
+    stream.eof()
+    status, err = stream.wait()
+    assert status == 0, (status, err)
+    for fd in stuck:
+        os.close(fd)
+
+
+@test
+def consumer_text_outlasts_what_was_copied_before_it(fixture):
+    stream = sharing(fixture)
+    kept = []
+    fixture.wayland.copy(lambda mime, fd: kept.append(fd))
+    until(lambda: kept, "request for the text")
+    fixture.wayland.hold_echo = True
+    take(fixture, stream, b"mine")
+    # Still being read when the consumer copied.
+    try:
+        os.write(kept[0], b"older")
+    except BrokenPipeError:
+        pass
+    os.close(kept[0])
+    fixture.wayland.echo()
+    assert clips_until(fixture, stream, b"newer") == [b"newer"]
+
+
+@test
+def an_announcement_older_than_the_consumer_text_is_ignored(fixture):
+    stream = sharing(fixture)
+    fixture.wayland.hold_echo = True
+    take(fixture, stream, b"mine")
+    # What the compositor sent before it handled the selection.
+    fixture.wayland.selection, mine = None, fixture.wayland.selection
+    fixture.wayland.copy(b"older")
+    fixture.wayland.selection = mine
+    time.sleep(0.1)
+    fixture.wayland.echo()
+    assert clips_until(fixture, stream, b"newer") == [b"newer"]
+
+
+@test
+def the_wlroots_data_control_protocol_serves_as_well(fixture):
+    stream = sharing(fixture, protocol=WLR_CLIPBOARD)
+    take(fixture, stream, b"in")
+    assert read_all(fixture.wayland.paste()) == b"in"
+    fixture.wayland.copy(b"out")
+    assert stream.expect(CLIPBOARD)[3] == b"out"
+
+
+
 LIMIT = 180
 # Waiting a tick between turns, the backlog test takes several times this.
 BACKLOG_LIMIT = 0.12  # seconds asleep; a 5 ms tick every turn comes to over 0.25

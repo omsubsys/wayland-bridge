@@ -22,7 +22,10 @@ import time
 ADDRESS = "0x12345678"
 MAGIC = b"SEAM"
 (HELLO, WINDOW, DESTROY, FRAME, INPUT, PAUSE, RESUME, ERROR, RESIZE, CLIPBOARD) = range(1, 11)
-CAPTURE, CAN_INPUT, CAN_RESIZE = 1, 2, 4
+CAPTURE, CAN_INPUT, CAN_RESIZE, CAN_CLIPBOARD = 1, 2, 4, 8
+EXT_CLIPBOARD = "ext_data_control_manager_v1"
+WLR_CLIPBOARD = "zwlr_data_control_manager_v1"
+SERVER_IDS = 0xFF000000
 
 GLOBALS = [
     ("wl_shm", 1),
@@ -50,6 +53,15 @@ REQUESTS = {
         ("axis_source", "u"), ("axis_stop", "uu"), ("axis_discrete", "uufi"), ("destroy", ""),
     ],
 }
+
+# The two data-control protocols differ only in their names.
+for prefix in ("ext", "zwlr"):
+    REQUESTS.update({
+        f"{prefix}_data_control_manager_v1": [("create_data_source", "u"), ("get_data_device", "uu"), ("destroy", "")],
+        f"{prefix}_data_control_device_v1": [("set_selection", "u"), ("destroy", ""), ("set_primary_selection", "u")],
+        f"{prefix}_data_control_source_v1": [("offer", "s"), ("destroy", "")],
+        f"{prefix}_data_control_offer_v1": [("receive", "sh"), ("destroy", "")],
+    })
 
 
 def pattern(width, height, stride):
@@ -89,6 +101,14 @@ class Compositor:
         self.log = []  # (interface, request, args)
         self.keymaps = []
         self.errors = []
+        self.device = None  # the agent's data-control device
+        self.sources = {}  # source -> offered MIME types
+        self.selection = None  # the agent's source, while it is the clipboard
+        self.offers = {}  # offer -> what to do with a descriptor asked for
+        self.hold_echo = False  # keep back the announcement of the agent's own selection
+        self._echo = None
+        self._next_offer = SERVER_IDS
+        self._app = None  # MIME types and writer of the app's copy
         self._credits = 0
         self._waiting = []
         self._lock = threading.RLock()
@@ -140,6 +160,63 @@ class Compositor:
                 self._delete(callback)
             self.held_syncs.clear()
             self._flush()
+
+    def copy(self, data, mimes=("text/plain;charset=utf-8",), primary=False):
+        """An app copies. `data` is bytes, or a function given the MIME type and
+        the descriptor, which it must close."""
+        def write(mime, fd):
+            def run():
+                try:
+                    with os.fdopen(fd, "wb") as pipe:
+                        pipe.write(data)
+                except OSError:
+                    pass
+            threading.Thread(target=run, daemon=True).start()
+        with self._lock:
+            if not primary:
+                self._cancel()
+                self._app = (mimes, data if callable(data) else write)
+            if self.device:
+                self._announce(mimes, data if callable(data) else write, 3 if primary else 1)
+                self._flush()
+
+    def echo(self):
+        """Announce what `hold_echo` kept back."""
+        with self._lock:
+            self.hold_echo = False
+            if self._echo:
+                self._announce(*self._echo, 1)
+                self._echo = None
+                self._flush()
+
+    def paste(self, mime="text/plain;charset=utf-8"):
+        """An app pastes the agent's selection: the end it would read."""
+        with self._lock:
+            assert self.selection and mime in self.sources[self.selection], "nothing of the agent's to paste"
+            reading, writing = os.pipe()
+            text = mime.encode() + b"\0"
+            body = struct.pack("<I", len(text)) + text + b"\0" * (-len(text) % 4)
+            self._flush()
+            message = struct.pack("<II", self.selection, (len(body) + 8) << 16) + body
+            socket.send_fds(self._client, [message], [writing])
+            os.close(writing)
+            return reading
+
+    def _announce(self, mimes, write, event):
+        offer, self._next_offer = self._next_offer, self._next_offer + 1
+        interface = self.objects[self.device].replace("device", "offer")
+        self.objects[offer] = interface
+        self.offers[offer] = write
+        self._send(self.device, 0, struct.pack("<I", offer))
+        for mime in mimes:
+            text = mime.encode() + b"\0"
+            self._send(offer, 0, struct.pack("<I", len(text)) + text + b"\0" * (-len(text) % 4))
+        self._send(self.device, event, struct.pack("<I", offer))
+
+    def _cancel(self):
+        if self.selection:
+            self._send(self.selection, 1)
+            self.selection = None
 
     def disconnect(self):
         with self._lock:
@@ -268,6 +345,31 @@ class Compositor:
             assert format == 1
             self.keymaps.append(os.pread(fd, size, 0))
             os.close(fd)
+        elif name == "create_data_source":
+            self._new(args[0], interface.replace("manager", "source"))
+            self.sources[args[0]] = []
+        elif name == "get_data_device":
+            assert self.objects[args[1]] == "wl_seat"
+            self._new(args[0], interface.replace("manager", "device"))
+            self.device = args[0]
+            if self._app:
+                self._announce(*self._app, 1)
+            else:
+                self._send(self.device, 1, struct.pack("<I", 0))
+        elif name == "offer":
+            self.sources[obj].append(args[0])
+        elif name == "set_selection":
+            self._cancel()
+            self._app = None
+            self.selection = args[0]
+            source = (tuple(self.sources[args[0]]), lambda mime, fd: os.close(fd))
+            if self.hold_echo:
+                self._echo = source
+            else:
+                self._announce(*source, 1)
+        elif name == "receive":
+            mime, fd = args
+            self.offers[obj](mime, fd)
         elif name == "capture_toplevel":
             new, _, handle = args
             self._new(new, "hyprland_toplevel_export_frame_v1")
@@ -291,6 +393,9 @@ class Compositor:
                 os.close(self.pools.pop(obj)[0])
             if interface == "wl_buffer":
                 os.close(self.buffers.pop(obj)[0])
+            if obj >= SERVER_IDS:
+                del self.objects[obj], self.offers[obj]
+                return
             self._delete(obj)
 
     def _new(self, obj, interface):
