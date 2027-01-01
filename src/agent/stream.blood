@@ -41,6 +41,9 @@ priv struct Stream {
     window: u32
     title: str
     board: clipboard.Board
+    openings: opened.Openings
+    /// The window's mark, or -1.
+    mark: i32
     hidden: bool
     failures: u32
     last_capture: u64
@@ -63,7 +66,9 @@ priv fn output_closed() -> sys.Failed {
 
 priv fn Stream.release(mut s: Stream) needs { std.sys.Clock } {
     if s.allow_input {
+        s.wayland.own_begins()
         s.input.release(mut s.wayland)
+        s.wayland.own_sent()
     }
 }
 
@@ -108,12 +113,15 @@ priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs 
             s.board.set(mut s.wayland, text)
         }
         .Inject(event) => if s.allow_input {
+            s.wayland.own_begins()
             try { s.input.apply(mut s.hyprland, mut s.wayland, event)? } catch {
                 sys.Failed { reason } => {
                     s.abandon_input()
                     fail sys.Failed { reason: reason.clone() }
                 }
             }
+            s.wayland.own_sent()
+            if s.input.took(event) { s.openings.press(std.sys.Clock.now()) }
         }
     }
     false
@@ -124,12 +132,14 @@ priv fn Stream.scroll(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Cloc
     if s.wheel.is_empty() { return }
     // Only a consumer offered input can have sent any.
     let wheel = std.mem.replace(mut s.wheel, Vec.new<protocol.Button>())
+    s.wayland.own_begins()
     try { s.input.scroll(mut s.hyprland, mut s.wayland, wheel)? } catch {
         sys.Failed { reason } => {
             s.abandon_input()
             fail sys.Failed { reason: reason.clone() }
         }
     }
+    s.wayland.own_sent()
 }
 
 priv fn Stream.owns(s: Stream, client: hypr.Client) fails { sys.Failed } {
@@ -255,9 +265,17 @@ priv fn Stream.destroyed(mut s: Stream) -> Step fails { sys.Failed } {
 priv fn Stream.hyprland_events(mut s: Stream, move events: Vec<hypr.Event>) -> Step needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
     for event in events {
         match event {
-            .Closed(address) => if address == s.address {
-                s.abandon_input()
-                return s.destroyed()?
+            .Opened(address) => {
+                // Without word of other input there is no telling.
+                if s.wayland.hears_input() && s.openings.opened(address, std.sys.Clock.now()) { s.note_openings() }
+            }
+            .Active(address) => if address != s.address { s.openings.left() }
+            .Closed(address) => {
+                if address == s.address {
+                    s.abandon_input()
+                    return s.destroyed()?
+                }
+                if s.openings.closed(address) { s.note_openings() }
             }
             .Title { address, title } => if address == s.address {
                 s.title = transport.bounded_title(title.clone())
@@ -265,6 +283,11 @@ priv fn Stream.hyprland_events(mut s: Stream, move events: Vec<hypr.Event>) -> S
         }
     }
     .Go
+}
+
+/// Tell x11-bridge-agent, which decides what is streamed.
+priv fn Stream.note_openings(s: Stream) needs { sys.Shim } {
+    sys.Shim.bridge_mark_note(s.mark, s.openings.addresses().view_of())
 }
 
 /// A capture failed: the window closed, was hidden, or the compositor refused.
@@ -357,6 +380,7 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
             }
         }
     }
+    if s.wayland.take_foreign() { s.openings.disturbed(std.sys.Clock.now()) }
     if s.wayland.take_failed() {
         let step = s.capture_failed()?
         if !(step is .Go) { return step }
@@ -507,6 +531,8 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
     // window that cannot be marked is only left as it was.
     let mark = if allow_input { hyprland.mark(address) } else { -1 }
     defer sys.close(mark)
+    // What an earlier transport left there.
+    sys.Shim.bridge_mark_note(mark, std.bytes.Bytes.new().view_of())
     let events = hyprland.listen()
     // Again now that a close would be heard: an address is reused.
     if pid is .Some(expected) {
@@ -534,6 +560,8 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
         window: window
         title: transport.bounded_title(target.title.clone())
         board: clipboard.Board.new(generation)
+        openings: opened.Openings.new()
+        mark: mark
         hidden: false
         failures: 0
         last_capture: 0

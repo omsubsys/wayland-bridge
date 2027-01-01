@@ -238,13 +238,39 @@ kind of window to the other. Each repository carries the same
   open file description (`fcntl` `F_OFD_SETLK`), so several can hold it and the
   kernel drops it when the process goes, however it goes. A mark is live only
   while such a lock is held, which `F_OFD_GETLK` tells without taking one. The
-  file itself means nothing and is left behind.
+  file is left behind and means nothing without the lock.
+- `wayland-bridge-agent` writes in the file which windows were opened from the
+  marked one by its consumer: their Hyprland addresses, 8 bytes each,
+  little-endian, at most 64. `x11-bridge-agent` streams those of a browser it is
+  already showing. A transport that starts empties the file.
 - A new key press, not a repeat or a key held since before, moves the focus to
   the transport's window only while Hyprland's active window has a live mark,
   and never under a session lock. A dialog or launcher that holds the keyboard
   keeps it: Hyprland refuses the request and the key is dropped.
 - An agent from before this neither marks nor looks, so a switch to or from its
   windows needs a click, as it did.
+
+### Windows the consumer opened
+
+Hyprland lists a browser's sign-in popup just like a window that somebody at the
+desktop opens in the same browser. So the agent goes by what led to it. A window
+is put down to the consumer when all of these hold:
+
+- The consumer pressed a key or button in the streamed window, and the press was
+  delivered, no more than 6 seconds before. Chromium lets a page open a window
+  for 5 seconds after one.
+- The focus has not gone to another window since.
+- Nobody else has used the keyboard or pointer since 2 seconds before the press.
+  `ext_idle_notifier_v1` version 2 tells of all input to the seat, and a
+  `wl_display.sync` after each batch of the agent's own tells that apart. Input
+  in the last 50 ms does not count, as a window that appears under the pointer
+  is itself taken for some.
+
+Anything else is left out, so a popup can be missed while somebody uses the
+desktop or another viewer. Without that protocol nothing is recorded. Input at
+the desktop is not heard of while the agent's own has not been answered, or
+within 5 ms after it, and a program that opens a window by itself within those
+6 seconds cannot be told from the consumer.
 
 ## Verification
 

@@ -33,6 +33,7 @@ GLOBALS = [
     ("hyprland_toplevel_export_manager_v1", 2),
     ("zwp_virtual_keyboard_manager_v1", 1),
     ("zwlr_virtual_pointer_manager_v1", 2),
+    ("ext_idle_notifier_v1", 2),
 ]
 
 # Request names and argument types: u=uint, i=int, f=fixed, s=string, h=fd.
@@ -43,6 +44,10 @@ REQUESTS = {
     "wl_shm_pool": [("create_buffer", "uiiiiu"), ("destroy", ""), ("resize", "i")],
     "wl_buffer": [("destroy", "")],
     "wl_seat": [],
+    "ext_idle_notifier_v1": [
+        ("destroy", ""), ("get_idle_notification", "uuu"), ("get_input_idle_notification", "uuu"),
+    ],
+    "ext_idle_notification_v1": [("destroy", "")],
     "hyprland_toplevel_export_manager_v1": [("capture_toplevel", "uiu"), ("destroy", "")],
     "hyprland_toplevel_export_frame_v1": [("copy", "ui"), ("destroy", "")],
     "zwp_virtual_keyboard_manager_v1": [("create_virtual_keyboard", "uu")],
@@ -109,6 +114,7 @@ class Compositor:
         self._echo = None
         self._next_offer = SERVER_IDS
         self._app = None  # MIME types and writer of the app's copy
+        self.idle = None  # the agent's notification of input to the seat
         self._credits = 0
         self._waiting = []
         self._lock = threading.RLock()
@@ -306,6 +312,8 @@ class Compositor:
         assert at == len(body), f"{name} has {len(body) - at} unread bytes"
         self.log.append((interface, name, [None if k == "h" else a for k, a in zip(signature, args)]))
 
+        if interface in ("zwp_virtual_keyboard_v1", "zwlr_virtual_pointer_v1") and name in ("key", "button", "axis", "motion_absolute"):
+            self._stir()
         if name == "sync" and self.hold_sync:
             self.objects[args[0]] = "wl_callback"
             self.held_syncs.append(args[0])
@@ -335,6 +343,11 @@ class Compositor:
             assert offset + stride * height <= size, "buffer outside its pool"
             self._new(new, "wl_buffer")
             self.buffers[new] = (os.dup(fd), offset, width, height, stride, format)
+        elif name == "get_input_idle_notification":
+            assert self.objects[args[2]] == "wl_seat"
+            self._new(args[0], "ext_idle_notification_v1")
+            self.idle = args[0]
+            self._send(self.idle, 0)
         elif name == "create_virtual_keyboard":
             assert self.objects[args[0]] == "wl_seat"
             self._new(args[1], "zwp_virtual_keyboard_v1")
@@ -397,6 +410,18 @@ class Compositor:
                 del self.objects[obj], self.offers[obj]
                 return
             self._delete(obj)
+
+    def _stir(self):
+        """The seat is used, and is idle again at once."""
+        if self.idle:
+            self._send(self.idle, 1)
+            self._send(self.idle, 0)
+
+    def touch(self):
+        """Somebody at the desktop uses the keyboard or the pointer."""
+        with self._lock:
+            self._stir()
+            self._flush()
 
     def _new(self, obj, interface):
         assert obj not in self.objects, f"object {obj} is still alive"
