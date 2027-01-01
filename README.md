@@ -260,17 +260,19 @@ is put down to the consumer when all of these hold:
   delivered, no more than 6 seconds before. Chromium lets a page open a window
   for 5 seconds after one.
 - The focus has not gone to another window since.
-- Nobody else has used the keyboard or pointer since 2 seconds before the press.
+- Nobody else has used the keyboard or pointer since 6 seconds before the press,
+  as a window that they asked for may take as long to open.
   `ext_idle_notifier_v1` version 2 tells of all input to the seat, and a
   `wl_display.sync` after each batch of the agent's own tells that apart. Input
   in the last 50 ms does not count, as a window that appears under the pointer
   is itself taken for some.
 
 Anything else is left out, so a popup can be missed while somebody uses the
-desktop or another viewer. Without that protocol nothing is recorded. Input at
+desktop or another viewer, and for 6 seconds after. Without that protocol nothing is recorded. Input at
 the desktop is not heard of while the agent's own has not been answered, or
-within 5 ms after it, and a program that opens a window by itself within those
-6 seconds cannot be told from the consumer.
+within 5 ms after it, what was done there before the
+stream began is not known, and a program that opens a window by itself within
+those 6 seconds cannot be told from the consumer.
 
 ## Verification
 

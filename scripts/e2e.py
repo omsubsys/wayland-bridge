@@ -1544,6 +1544,20 @@ def a_window_is_not_recorded_just_after_somebody_at_the_desktop_acted(fixture):
 
 
 @test
+def a_slow_window_of_somebody_at_the_desktop_is_not_recorded(fixture):
+    """They clicked, and the consumer typed before what they asked for opened."""
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    fixture.wayland.touch()
+    time.sleep(3)
+    fixture.hypr.active = ADDRESS
+    stream.key(A, True)
+    until(lambda: (KEY_A, 1) in fixture.wayland.keys(), "the key")
+    time.sleep(0.1)
+    never_recorded(fixture)
+
+
+@test
 def a_window_is_not_recorded_once_the_focus_has_moved(fixture):
     clicked(fixture)
     fixture.hypr.emit(f"activewindowv2>>{OTHER[2:]}")
