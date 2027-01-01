@@ -375,6 +375,26 @@ def title_events_update_window_metadata(fixture):
     until(lambda: stream.expect(WINDOW)[3] == wanted, "v2 title")
 
 
+def retitled_while_starting(fixture, **options):
+    """The title changes once the agent has looked, before it can hear of it."""
+    def change():
+        fixture.hypr.clients = [dict(fixture.hypr.clients[0], title="Sign in")]
+
+    fixture.hypr.after["clients"] = change
+    payload = fixture.stream(**options).expect(WINDOW)[3]
+    assert payload == window_payload(96, 64, "Sign in"), payload
+
+
+@test
+def a_title_changed_while_the_stream_starts_is_not_missed(fixture):
+    retitled_while_starting(fixture)
+
+
+@test
+def nor_is_it_when_the_process_is_checked(fixture):
+    retitled_while_starting(fixture, pid=fixture.hypr.clients[0]["pid"])
+
+
 @test
 def close_event_delivers_destroy_and_releases(fixture):
     stream = fixture.stream(allow_input=True)

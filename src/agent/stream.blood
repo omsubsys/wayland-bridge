@@ -534,12 +534,15 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
     // What an earlier transport left there.
     sys.Shim.bridge_mark_note(mark, std.bytes.Bytes.new().view_of())
     let events = hyprland.listen()
-    // Again now that a close would be heard: an address is reused.
-    if pid is .Some(expected) {
-        let .Some(now) = hyprland.window(window)? else {
-            fail sys.Failed { reason: "selected Hyprland window was not found" }
-        }
-        now.check_owner(expected)?
+    // Again now that changes would be heard: the title may have changed since,
+    // and if the window closed its address may have been reused.
+    let title = target.title.clone()
+    let current = hyprland.window(window)?
+    if current is .Some(now) {
+        if pid is .Some(expected) { now.check_owner(expected)? }
+        title = now.title.clone()
+    } else if pid.is_some() {
+        fail sys.Failed { reason: "selected Hyprland window was not found" }
     }
     let input = input.State.new(address, window, std.sys.Clock.now())
     if pid is .Some(expected) { input.owned_by(expected) }
@@ -558,7 +561,7 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
         eof: false
         address: address
         window: window
-        title: transport.bounded_title(target.title.clone())
+        title: transport.bounded_title(title)
         board: clipboard.Board.new(generation)
         openings: opened.Openings.new()
         mark: mark
