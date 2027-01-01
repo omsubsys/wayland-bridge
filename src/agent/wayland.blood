@@ -27,6 +27,13 @@ const EXT_DATA_MANAGER: u8 = 14
 const WLR_DATA_MANAGER: u8 = 15
 const DATA_DEVICE: u8 = 16
 const DATA_SOURCE: u8 = 17
+const IDLE_NOTIFIER: u8 = 18
+const IDLE: u8 = 19
+/// Answers once the compositor has handled input of ours.
+const OWN: u8 = 20
+/// The seat counts as idle after this long. Shorter than the time between two
+/// pointer motions of a consumer, so that others' input shows between them.
+const IDLE_MS: u32 = 5
 
 priv fn interface_name(kind: u8) -> str {
     match kind {
@@ -47,6 +54,9 @@ priv fn interface_name(kind: u8) -> str {
         WLR_DATA_MANAGER => "zwlr_data_control_manager_v1"
         DATA_DEVICE => "data_control_device"
         DATA_SOURCE => "data_control_source"
+        IDLE_NOTIFIER => "ext_idle_notifier_v1"
+        IDLE => "ext_idle_notification_v1"
+        OWN => "wl_callback"
         _ => "unknown"
     }
 }
@@ -140,6 +150,12 @@ pub struct Session {
     /// The offers not yet destroyed.
     priv offers: Vec<u32>
     priv notices: Vec<Notice>
+    /// Whether input to the seat is heard of.
+    priv listening: bool
+    /// Batches of our own input the compositor may not have handled yet.
+    priv own: u32
+    /// Somebody else's input has arrived since `take_foreign`.
+    priv foreign: bool
 }
 
 pub fn Session.closed() -> Session {
@@ -170,6 +186,9 @@ pub fn Session.closed() -> Session {
         data_device: 0
         offers: Vec.new<u32>()
         notices: Vec.new<Notice>()
+        listening: false
+        own: 0
+        foreign: false
     }
 }
 
@@ -422,6 +441,13 @@ priv fn Session.event(mut s: Session, object: u32, opcode: u32, body: [u8]) need
     } else if kind == CALLBACK {
         s.synced = true
         s.retire(object)
+    } else if kind == OWN {
+        if s.own > 0 { s.own -= 1 }
+        s.retire(object)
+    } else if kind == IDLE && opcode == 1 {
+        // Events come in the order things happened, so input of ours is heard
+        // of before the answer that follows it.
+        if s.own == 0 { s.foreign = true }
     } else if kind == FRAME && object == s.pending.frame {
         s.frame_event(opcode, body)?
     } else if kind == DATA_DEVICE {
@@ -604,6 +630,41 @@ priv fn Session.bind_clipboard(mut s: Session, seat: u32) fails { sys.Failed } {
     s.request_u32s(s.data_manager, 1, [s.data_device, seat])
 }
 
+/// Hear of all input to the seat, whoever it is from. Version 2 also tells while
+/// an application keeps the screen awake, as one playing a video does.
+priv fn Session.bind_idle(mut s: Session, seat: u32) fails { sys.Failed } {
+    let name = interface_name(IDLE_NOTIFIER)
+    for i in 0..s.globals.len() {
+        if s.globals[i].interface != name || s.globals[i].version < 2 { continue }
+        let notifier = s.bind(IDLE_NOTIFIER, 2)?
+        let idle = s.allocate(IDLE)
+        s.request_u32s(notifier, 2, [idle, IDLE_MS, seat])
+        s.listening = true
+        return
+    }
+}
+
+/// Whether the compositor tells of input to the seat.
+pub fn Session.hears_input(s: Session) -> bool {
+    s.listening
+}
+
+/// Input of ours follows, until `own_sent`.
+pub fn Session.own_begins(mut s: Session) {
+    if s.listening { s.own += 1 }
+}
+
+pub fn Session.own_sent(mut s: Session) {
+    if !s.listening { return }
+    let callback = s.allocate(OWN)
+    s.request_u32s(DISPLAY, 0, [callback])
+}
+
+/// Whether somebody else's input has arrived since the last call.
+pub fn Session.take_foreign(mut s: Session) -> bool {
+    std.mem.replace(mut s.foreign, false)
+}
+
 /// Connect to the compositor socket and bind what capture needs, plus virtual
 /// input devices when `allow_input` is set.
 pub fn Session.connect(mut s: Session, path: str, allow_input: bool) needs { sys.Shim, std.os.Libc, std.sys.Clock } fails { sys.Failed } {
@@ -625,6 +686,7 @@ pub fn Session.connect(mut s: Session, path: str, allow_input: bool) needs { sys
         s.request_u32s(pointers, 0, [0, s.pointer])
         s.send_keymap()?
         s.bind_clipboard(seat)?
+        s.bind_idle(seat)?
     }
     s.greet(mut scratch)?
 }

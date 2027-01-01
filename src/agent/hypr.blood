@@ -287,6 +287,11 @@ pub fn Hyprland.mark(h: Hyprland, address: u64) -> i32 needs { sys.Shim } {
     sys.Shim.bridge_mark_hold(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address)
 }
 
+/// Whether the agent streaming `address` says that `other` was opened from it.
+pub fn Hyprland.opened_from(h: Hyprland, address: u64, other: u64) -> bool needs { sys.Shim } {
+    sys.Shim.bridge_mark_opened(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address, other) == 1
+}
+
 /// Whether either bridge agent is streaming a window.
 pub fn Hyprland.marked(h: Hyprland, address: u64) -> bool needs { sys.Shim } {
     sys.Shim.bridge_mark_live(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address) == 1
@@ -702,6 +707,9 @@ pub fn unscaled(pixels: u32, percent: u64) -> u64 {
 }
 
 pub enum Event {
+    Opened(u64)
+    /// The window with the focus, or 0.
+    Active(u64)
     Closed(u64)
     Title { address: u64, title: str }
 }
@@ -712,6 +720,15 @@ pub fn parse_event(line: str) -> Option<Event> {
     }
     let kind = line[0..split]
     let data = line[split + 2..]
+    if kind == "openwindow" {
+        let end = data.find(",") catch { std.NotFound { .. } => return .None }
+        return try { .Some(.Opened(parse_address(data[0..end])?)) } catch {
+            sys.Failed { .. } => .None
+        }
+    }
+    if kind == "activewindowv2" {
+        return .Some(.Active(try { parse_address(data)? } catch { sys.Failed { .. } => 0 }))
+    }
     if kind == "closewindow" {
         return try { .Some(.Closed(parse_address(data)?)) } catch {
             sys.Failed { .. } => .None

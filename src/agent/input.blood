@@ -109,6 +109,16 @@ pub fn State.release(mut s: State, mut w: wayland.Session) needs { std.sys.Clock
     w.modifiers(s.depressed(), s.locked)
 }
 
+/// Whether `event` pressed something that the window now has: a press that was
+/// not dropped.
+pub fn State.took(s: State, event: protocol.Input) -> bool {
+    match event {
+        .Button { button, pressed } => pressed && s.buttons.contains(button)
+        .Key { keysym, pressed } => pressed && s.held(keysym).is_some()
+        _ => false
+    }
+}
+
 /// The consumer has given the window a size from now on.
 pub fn State.resized(mut s: State) {
     s.sized = true

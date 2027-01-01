@@ -1442,6 +1442,109 @@ def a_transport_that_takes_input_marks_its_window(fixture):
     assert not is_marked(fixture, ADDRESS)
 
 
+POPUP = "0x77"
+
+
+def opened(fixture, address=ADDRESS):
+    """The windows the agent says were opened from the one it streams."""
+    with open(mark_path(fixture, address), "rb") as file:
+        data = file.read()
+    return [f"0x{at:x}" for (at,) in struct.iter_unpack("<Q", data)]
+
+
+def clicked(fixture, **options):
+    stream = fixture.stream(allow_input=True, **options)
+    stream.expect(FRAME)
+    stream.motion(5, 6)
+    stream.button(1, True)
+    stream.button(1, False)
+    until(lambda: (LEFT_BUTTON, 0) in fixture.wayland.buttons(), "the click")
+    time.sleep(0.1)
+    return stream
+
+
+def opens(fixture, address=POPUP):
+    fixture.hypr.emit(f"openwindow>>{address[2:]},1,google-chrome,Sign in")
+
+
+@test
+def a_window_opened_by_a_press_is_recorded_until_it_closes(fixture):
+    clicked(fixture)
+    opens(fixture)
+    until(lambda: opened(fixture) == [POPUP], "the popup")
+    fixture.hypr.emit(f"closewindow>>{POPUP[2:]}")
+    until(lambda: opened(fixture) == [], "the popup to be forgotten")
+
+
+@test
+def a_window_opened_by_a_key_is_recorded(fixture):
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    fixture.hypr.active = ADDRESS
+    stream.key(A, True)
+    until(lambda: (KEY_A, 1) in fixture.wayland.keys(), "the key")
+    time.sleep(0.1)
+    opens(fixture)
+    until(lambda: opened(fixture) == [POPUP], "the popup")
+
+
+def never_recorded(fixture):
+    opens(fixture)
+    time.sleep(0.4)
+    assert opened(fixture) == [], opened(fixture)
+
+
+@test
+def a_window_opened_without_a_press_is_not_recorded(fixture):
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    stream.motion(5, 6)
+    never_recorded(fixture)
+
+
+@test
+def a_window_is_not_recorded_once_somebody_at_the_desktop_acts(fixture):
+    clicked(fixture)
+    fixture.wayland.touch()
+    time.sleep(0.2)
+    never_recorded(fixture)
+
+
+@test
+def a_window_is_not_recorded_just_after_somebody_at_the_desktop_acted(fixture):
+    stream = fixture.stream(allow_input=True)
+    stream.expect(FRAME)
+    fixture.wayland.touch()
+    time.sleep(0.2)
+    fixture.hypr.active = ADDRESS
+    stream.key(A, True)
+    until(lambda: (KEY_A, 1) in fixture.wayland.keys(), "the key")
+    time.sleep(0.1)
+    never_recorded(fixture)
+
+
+@test
+def a_window_is_not_recorded_once_the_focus_has_moved(fixture):
+    clicked(fixture)
+    fixture.hypr.emit(f"activewindowv2>>{OTHER[2:]}")
+    never_recorded(fixture)
+
+
+@test
+def nothing_is_recorded_without_word_of_other_input(fixture):
+    fixture.wayland.globals = [g for g in fixture.wayland.globals if g[0] != "ext_idle_notifier_v1"]
+    clicked(fixture)
+    never_recorded(fixture)
+
+
+@test
+def what_an_earlier_transport_recorded_is_cleared(fixture):
+    with open(mark_path(fixture, ADDRESS), "wb") as file:
+        file.write(struct.pack("<Q", 0x77))
+    fixture.stream(allow_input=True).expect(FRAME)
+    assert opened(fixture) == []
+
+
 @test
 def a_new_press_takes_the_keyboard_from_another_streamed_window(fixture):
     stream = fixture.stream(allow_input=True)
