@@ -1571,6 +1571,101 @@ def nothing_is_recorded_without_word_of_other_input(fixture):
     never_recorded(fixture)
 
 
+IME = "activelayout>>hl-virtual-keyboard-fcitx5,English (US)"
+NEXT = "0x88"
+
+
+def click_again(fixture, stream):
+    fixture.hypr.active = ADDRESS
+    sent = len(fixture.wayland.buttons())
+    stream.button(1, True)
+    stream.button(1, False)
+    until(lambda: len(fixture.wayland.buttons()) >= sent + 2, "the next click")
+    time.sleep(0.1)
+
+
+def a_popup_came_and_went(fixture):
+    stream = clicked(fixture)
+    opens(fixture)
+    until(lambda: opened(fixture) == [POPUP], "the popup")
+    return stream
+
+
+@test
+def the_input_method_answering_a_popup_closing_does_not_rule_out_the_next(fixture):
+    stream = a_popup_came_and_went(fixture)
+    fixture.hypr.emit(f"closewindow>>{POPUP[2:]}")
+    until(lambda: opened(fixture) == [], "the popup to be forgotten")
+    fixture.hypr.emit(IME)
+    time.sleep(0.005)
+    fixture.wayland.touch()
+    time.sleep(0.2)
+    click_again(fixture, stream)
+    opens(fixture, NEXT)
+    until(lambda: opened(fixture) == [NEXT], "the next popup")
+
+
+@test
+def somebody_acting_as_a_popup_closes_still_rules_out_the_next(fixture):
+    stream = a_popup_came_and_went(fixture)
+    fixture.wayland.touch()
+    time.sleep(0.005)
+    fixture.hypr.emit(f"closewindow>>{POPUP[2:]}")
+    until(lambda: opened(fixture) == [], "the popup to be forgotten")
+    time.sleep(0.2)
+    click_again(fixture, stream)
+    opens(fixture, NEXT)
+    time.sleep(0.4)
+    assert opened(fixture) == [], opened(fixture)
+
+
+def input_record(fixture, address):
+    return mark_path(fixture, address) + ".input"
+
+
+def popup_agent_sends(fixture):
+    """What the popup's own agent says as it sends input."""
+    now = time.monotonic_ns()
+    with open(input_record(fixture, POPUP), "wb") as file:
+        file.write(struct.pack("<QQ", now, now + 5_000_000).ljust(256, b"\0"))
+
+
+@test
+def input_of_the_popups_own_agent_does_not_rule_out_the_next(fixture):
+    stream = a_popup_came_and_went(fixture)
+    popup_agent_sends(fixture)
+    fixture.wayland.touch()
+    time.sleep(0.2)
+    click_again(fixture, stream)
+    opens(fixture, NEXT)
+    until(lambda: opened(fixture) == [POPUP, NEXT], "the next popup")
+
+
+@test
+def input_of_another_windows_agent_rules_out_the_next(fixture):
+    stream = a_popup_came_and_went(fixture)
+    now = time.monotonic_ns()
+    with open(input_record(fixture, OTHER), "wb") as file:
+        file.write(struct.pack("<QQ", now, now + 5_000_000).ljust(256, b"\0"))
+    fixture.wayland.touch()
+    time.sleep(0.2)
+    click_again(fixture, stream)
+    opens(fixture, NEXT)
+    time.sleep(0.4)
+    assert opened(fixture) == [POPUP], opened(fixture)
+
+
+@test
+def an_agent_says_when_it_sent_input(fixture):
+    before = time.monotonic_ns()
+    clicked(fixture)
+    with open(input_record(fixture, ADDRESS), "rb") as file:
+        data = file.read()
+    batches = [pair for pair in struct.iter_unpack("<QQ", data) if pair[0]]
+    assert len(data) == 256 and batches, data
+    assert all(before <= start <= end <= time.monotonic_ns() for start, end in batches), batches
+
+
 @test
 def what_an_earlier_transport_recorded_is_cleared(fixture):
     with open(mark_path(fixture, ADDRESS), "wb") as file:

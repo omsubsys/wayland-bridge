@@ -53,6 +53,8 @@ test "the active window may be absent" {
 
 test "events name the window that closed or changed its title" {
     assert parse_event("closewindow>>55aabbcc") is .Some(.Closed(0x55aabbcc))
+    assert parse_event("activelayout>>hl-virtual-keyboard-fcitx5,English (US)") is .Some(.Composed)
+    assert parse_event("activelayout>>at-translated-set-2-keyboard,English (US)") is .None
     assert parse_event("windowtitle>>55aabbcc,hello, world") is .Some(.Title { .. })
     if parse_event("windowtitle>>55aabbcc,hello, world") is .Some(.Title { address, title }) {
         assert address == 0x55aabbcc
