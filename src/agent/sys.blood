@@ -20,9 +20,8 @@ pub extern service Shim {
     fn bridge_mark_live(runtime: [u8], instance: [u8], address: u64) -> i32 = "bridge_mark_live";
     fn bridge_mark_note(fd: i32, addresses: [u8]) = "bridge_mark_note";
     fn bridge_mark_opened(runtime: [u8], instance: [u8], address: u64, other: u64) -> i32 = "bridge_mark_opened";
-    fn bridge_input_open(runtime: [u8], instance: [u8], address: u64) -> i32 = "bridge_input_open";
-    fn bridge_input_write(fd: i32, times: [u8]) = "bridge_input_write";
-    fn bridge_input_read(runtime: [u8], instance: [u8], address: u64, mut times: [u8]) -> i32 = "bridge_input_read";
+    fn bridge_input_write(runtime: [u8], instance: [u8], address: u64, consumer: [u8], times: [u8]) = "bridge_input_write";
+    fn bridge_input_read(runtime: [u8], instance: [u8], address: u64, consumer: [u8], mut times: [u8]) -> i32 = "bridge_input_read";
 }
 
 /// The other end must accept each message within this long.

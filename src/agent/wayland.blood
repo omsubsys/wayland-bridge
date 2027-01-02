@@ -31,6 +31,8 @@ const IDLE_NOTIFIER: u8 = 18
 const IDLE: u8 = 19
 /// Answers once the compositor has handled input of ours.
 const OWN: u8 = 20
+/// Answers just before the compositor handles input of ours.
+const OPENS: u8 = 21
 /// The seat counts as idle after this long. Shorter than the time between two
 /// pointer motions of a consumer, so that others' input shows between them.
 const IDLE_MS: u32 = 5
@@ -57,6 +59,7 @@ priv fn interface_name(kind: u8) -> str {
         IDLE_NOTIFIER => "ext_idle_notifier_v1"
         IDLE => "ext_idle_notification_v1"
         OWN => "wl_callback"
+        OPENS => "wl_callback"
         _ => "unknown"
     }
 }
@@ -152,10 +155,19 @@ pub struct Session {
     priv notices: Vec<Notice>
     /// Whether input to the seat is heard of.
     priv listening: bool
-    /// Batches of our own input the compositor may not have handled yet.
-    priv own: u32
-    /// Somebody else's input has arrived since `take_foreign`.
-    priv foreign: bool
+    /// A batch with something in it the compositor counts as input has been
+    /// begun and not yet ended.
+    priv opening: bool
+    /// When each batch not yet answered was begun, oldest first. The compositor
+    /// is handling our input from a batch's `OPENS` to its `OWN`.
+    priv queued: Vec<u64>
+    priv handling: bool
+    /// How often somebody else's input has arrived since `take_foreign`.
+    priv foreign: u32
+    /// For each input of ours heard of, when it was sent and when heard, oldest
+    /// first, and whether that has changed since `take_echoes`.
+    priv echoes: Vec<(u64, u64)>
+    priv echoed: bool
 }
 
 pub fn Session.closed() -> Session {
@@ -187,8 +199,12 @@ pub fn Session.closed() -> Session {
         offers: Vec.new<u32>()
         notices: Vec.new<Notice>()
         listening: false
-        own: 0
-        foreign: false
+        opening: false
+        queued: Vec.new<u64>()
+        handling: false
+        foreign: 0
+        echoes: Vec.new<(u64, u64)>()
+        echoed: false
     }
 }
 
@@ -441,13 +457,24 @@ priv fn Session.event(mut s: Session, object: u32, opcode: u32, body: [u8]) need
     } else if kind == CALLBACK {
         s.synced = true
         s.retire(object)
+    } else if kind == OPENS {
+        s.handling = true
+        s.retire(object)
     } else if kind == OWN {
-        if s.own > 0 { s.own -= 1 }
+        s.handling = false
+        if !s.queued.is_empty() { let _ = try s.queued.remove(0) }
         s.retire(object)
     } else if kind == IDLE && opcode == 1 {
-        // Events come in the order things happened, so input of ours is heard
-        // of before the answer that follows it.
-        if s.own == 0 { s.foreign = true }
+        // The compositor takes a client's requests in one go, and its events
+        // come in the order things happened: what is heard between the two
+        // answers around our input is that input and nothing else.
+        if !s.handling {
+            s.foreign += 1
+        } else if !s.queued.is_empty() {
+            if s.echoes.len() >= opened.ECHOES_KEPT { let _ = try s.echoes.remove(0) }
+            s.echoes.push((s.queued[0], std.sys.Clock.now()))
+            s.echoed = true
+        }
     } else if kind == FRAME && object == s.pending.frame {
         s.frame_event(opcode, body)?
     } else if kind == DATA_DEVICE {
@@ -649,20 +676,46 @@ pub fn Session.hears_input(s: Session) -> bool {
     s.listening
 }
 
-/// Input of ours follows, until `own_sent`.
-pub fn Session.own_begins(mut s: Session) {
-    if s.listening { s.own += 1 }
+/// Ahead of a request the compositor counts as input: ask it to say when it
+/// gets there. Once for a batch, which ends with `own_sent`.
+priv fn Session.emits(mut s: Session) needs { std.sys.Clock } {
+    if !s.listening || s.opening { return }
+    s.opening = true
+    s.queued.push(std.sys.Clock.now())
+    let callback = s.allocate(OPENS)
+    s.request_u32s(DISPLAY, 0, [callback])
 }
 
+/// The input queued since the last call, if any, is all of it.
 pub fn Session.own_sent(mut s: Session) {
-    if !s.listening { return }
+    if !std.mem.replace(mut s.opening, false) { return }
     let callback = s.allocate(OWN)
     s.request_u32s(DISPLAY, 0, [callback])
 }
 
-/// Whether somebody else's input has arrived since the last call.
-pub fn Session.take_foreign(mut s: Session) -> bool {
-    std.mem.replace(mut s.foreign, false)
+/// How often somebody else's input has arrived since the last call.
+pub fn Session.take_foreign(mut s: Session) -> u32 {
+    std.mem.replace(mut s.foreign, 0u32)
+}
+
+/// A record of the input of ours heard of, if more has been since the last
+/// call. Always the same length.
+pub fn Session.take_echoes(mut s: Session) -> Option<std.bytes.Bytes> {
+    if !std.mem.replace(mut s.echoed, false) { return .None }
+    .Some(s.echo_record())
+}
+
+pub fn Session.echo_record(s: Session) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for (sent, heard) in s.echoes {
+        out.push_u64_le(sent)
+        out.push_u64_le(heard)
+    }
+    for _ in s.echoes.len()..opened.ECHOES_KEPT {
+        out.push_u64_le(0)
+        out.push_u64_le(0)
+    }
+    out
 }
 
 /// Connect to the compositor socket and bind what capture needs, plus virtual
@@ -737,20 +790,24 @@ pub fn Session.take_failed(mut s: Session) -> bool {
     std.mem.replace(mut s.failed, false)
 }
 
-pub fn Session.key(mut s: Session, time: u32, key: u32, pressed: bool) {
+pub fn Session.key(mut s: Session, time: u32, key: u32, pressed: bool) needs { std.sys.Clock } {
+    s.emits()
     s.request_u32s(s.keyboard, 1, [time, key, if pressed { 1 } else { 0 }])
 }
 
-pub fn Session.modifiers(mut s: Session, depressed: u32, locked: u32) {
+pub fn Session.modifiers(mut s: Session, depressed: u32, locked: u32) needs { std.sys.Clock } {
+    s.emits()
     s.request_u32s(s.keyboard, 2, [depressed, 0, locked, 0])
 }
 
-pub fn Session.button(mut s: Session, time: u32, button: u32, pressed: bool) {
+pub fn Session.button(mut s: Session, time: u32, button: u32, pressed: bool) needs { std.sys.Clock } {
+    s.emits()
     s.request_u32s(s.pointer, 2, [time, button, if pressed { 1 } else { 0 }])
 }
 
 /// A vertical scroll of `value` in 24.8 fixed point.
-pub fn Session.scroll(mut s: Session, time: u32, value: i32) {
+pub fn Session.scroll(mut s: Session, time: u32, value: i32) needs { std.sys.Clock } {
+    s.emits()
     s.request_u32s(s.pointer, 3, [time, 0, value.to_u32()])
 }
 

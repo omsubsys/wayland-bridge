@@ -287,15 +287,16 @@ pub fn Hyprland.mark(h: Hyprland, address: u64) -> i32 needs { sys.Shim } {
     sys.Shim.bridge_mark_hold(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address)
 }
 
-/// Where this agent says when it sent input, while it streams `address`, or -1.
-pub fn Hyprland.input_record(h: Hyprland, address: u64) -> i32 needs { sys.Shim } {
-    sys.Shim.bridge_input_open(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address)
+/// Say when input of this agent's, streaming `address` for `consumer`, was
+/// heard of. Nothing for a consumer with no name.
+pub fn Hyprland.note_input(h: Hyprland, address: u64, consumer: str, record: [u8]) needs { sys.Shim } {
+    sys.Shim.bridge_input_write(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address, std.bytes.of_str(consumer).view_of(), record)
 }
 
-/// What the agent streaming `address` wrote of when it sent input.
-pub fn Hyprland.input_sent(h: Hyprland, address: u64) -> std.bytes.Bytes needs { sys.Shim } {
-    let times = std.bytes.Bytes.zeroed(512)
-    let n = sys.Shim.bridge_input_read(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address, mut times.slice_mut(0, 512))
+/// What the agent streaming `address` for `consumer` last wrote of its input.
+pub fn Hyprland.input_sent(h: Hyprland, address: u64, consumer: str) -> std.bytes.Bytes needs { sys.Shim } {
+    let times = std.bytes.Bytes.zeroed(4096)
+    let n = sys.Shim.bridge_input_read(std.bytes.of_str(h.runtime_dir).view_of(), std.bytes.of_str(h.instance).view_of(), address, std.bytes.of_str(consumer).view_of(), mut times.slice_mut(0, 4096))
     times.truncate(n.to_u64())
     times
 }

@@ -44,11 +44,12 @@ priv struct Stream {
     openings: opened.Openings
     /// The window's mark, or -1.
     mark: i32
-    /// When this transport sent input, and where it says so, or -1.
-    sent: opened.Sent
-    record: i32
+    /// Names the consumer to its other transports, or "".
+    consumer_id: str
     /// When Hyprland's latest events were read.
     heard: u64
+    /// When the latest wait for something to do ended.
+    polled: u64
     hidden: bool
     failures: u32
     last_capture: u64
@@ -69,32 +70,24 @@ priv fn output_closed() -> sys.Failed {
     sys.Failed { reason: "output transport closed" }
 }
 
-/// Input of ours follows, until `own_sent`. Said before any is sent, so that
-/// another agent that hears of it finds it said.
-priv fn Stream.own_begins(mut s: Stream) needs { sys.Shim, std.sys.Clock } {
-    s.sent.begin(std.sys.Clock.now())
-    sys.Shim.bridge_input_write(s.record, s.sent.record().view_of())
-    s.wayland.own_begins()
-}
-
-priv fn Stream.own_sent(mut s: Stream) needs { sys.Shim, std.sys.Clock } {
-    s.wayland.own_sent()
-    s.sent.end(std.sys.Clock.now())
-    sys.Shim.bridge_input_write(s.record, s.sent.record().view_of())
+/// Tell the consumer's other transports of input of ours that has been heard.
+priv fn Stream.note_echoes(mut s: Stream) needs { sys.Shim } {
+    if s.wayland.take_echoes() is .Some(record) {
+        s.hyprland.note_input(s.address, s.consumer_id, record.view_of())
+    }
 }
 
 /// Leave out what was heard of the input of the consumer's other streams.
 priv fn Stream.excuse(mut s: Stream) needs { sys.Shim } {
     for address in s.openings.streams() {
-        s.openings.excuse(s.hyprland.input_sent(address).view_of())
+        s.openings.excuse(s.hyprland.input_sent(address, s.consumer_id).view_of())
     }
 }
 
-priv fn Stream.release(mut s: Stream) needs { sys.Shim, std.sys.Clock } {
+priv fn Stream.release(mut s: Stream) needs { std.sys.Clock } {
     if s.allow_input {
-        s.own_begins()
         s.input.release(mut s.wayland)
-        s.own_sent()
+        s.wayland.own_sent()
     }
 }
 
@@ -139,14 +132,13 @@ priv fn Stream.perform(mut s: Stream, command: transport.Command) -> bool needs 
             s.board.set(mut s.wayland, text)
         }
         .Inject(event) => if s.allow_input {
-            s.own_begins()
             try { s.input.apply(mut s.hyprland, mut s.wayland, event)? } catch {
                 sys.Failed { reason } => {
                     s.abandon_input()
                     fail sys.Failed { reason: reason.clone() }
                 }
             }
-            s.own_sent()
+            s.wayland.own_sent()
             if s.input.took(event) { s.openings.press(std.sys.Clock.now()) }
         }
     }
@@ -158,14 +150,13 @@ priv fn Stream.scroll(mut s: Stream) needs { sys.Shim, std.os.Libc, std.sys.Cloc
     if s.wheel.is_empty() { return }
     // Only a consumer offered input can have sent any.
     let wheel = std.mem.replace(mut s.wheel, Vec.new<protocol.Button>())
-    s.own_begins()
     try { s.input.scroll(mut s.hyprland, mut s.wayland, wheel)? } catch {
         sys.Failed { reason } => {
             s.abandon_input()
             fail sys.Failed { reason: reason.clone() }
         }
     }
-    s.own_sent()
+    s.wayland.own_sent()
 }
 
 priv fn Stream.owns(s: Stream, client: hypr.Client) fails { sys.Failed } {
@@ -307,8 +298,8 @@ priv fn Stream.hyprland_events(mut s: Stream, move events: Vec<hypr.Event>) -> S
                 if s.openings.closed(address, s.heard) { s.note_openings() }
             }
             .Composed => {
-                let records: Vec<std.bytes.Bytes> = [s.sent.record()]
-                for address in s.openings.streams() { records.push(s.hyprland.input_sent(address)) }
+                let records: Vec<std.bytes.Bytes> = [s.wayland.echo_record()]
+                for address in s.openings.streams() { records.push(s.hyprland.input_sent(address, s.consumer_id)) }
                 s.openings.composed(s.heard, records)
             }
             .Title { address, title } => if address == s.address {
@@ -387,6 +378,7 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
         [sys.POLLIN, sys.POLLIN, sys.POLLIN, sys.POLLOUT, sys.POLLIN],
         if s.backlog { 0 } else { TICK_MS },
     )?
+    let since = std.mem.replace(mut s.polled, std.sys.Clock.now())
     if (ready & 1) != 0 {
         let room = scratch.slice_mut(0, 65536)
         let count = std.os.Libc.read(STDIN, mut room) catch {
@@ -416,9 +408,11 @@ priv fn Stream.turn(mut s: Stream, mut scratch: std.bytes.Bytes, mut arrived: Ve
             }
         }
     }
-    if s.wayland.take_foreign() {
-        s.excuse()
-        s.openings.disturbed(std.sys.Clock.now())
+    s.note_echoes()
+    let foreign = s.wayland.take_foreign()
+    if foreign > 0 {
+        let now = std.sys.Clock.now()
+        for _ in 0..foreign { s.openings.disturbed(since, now) }
     }
     if s.wayland.take_failed() {
         let step = s.capture_failed()?
@@ -549,7 +543,7 @@ priv fn set_nonblocking(fd: i32) -> i32 needs { sys.Shim, std.os.Libc } fails { 
 
 /// Stream one window until EOF, its destruction or a termination signal. The
 /// result is the number of the signal to die by.
-pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid: Option<i64>, generation: u64, allow_input: bool) -> Option<i32> needs { sys.Shim, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { sys.Failed } {
+pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid: Option<i64>, generation: u64, allow_input: bool, consumer_id: str) -> Option<i32> needs { sys.Shim, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { sys.Failed } {
     if !target.is_listed() {
         fail sys.Failed { reason: "selected Hyprland window is not mapped" }
     }
@@ -570,8 +564,6 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
     // window that cannot be marked is only left as it was.
     let mark = if allow_input { hyprland.mark(address) } else { -1 }
     defer sys.close(mark)
-    let record = if allow_input { hyprland.input_record(address) } else { -1 }
-    defer sys.close(record)
     // What an earlier transport left there.
     sys.Shim.bridge_mark_note(mark, std.bytes.Bytes.new().view_of())
     let events = hyprland.listen()
@@ -606,9 +598,9 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
         board: clipboard.Board.new(generation)
         openings: opened.Openings.new()
         mark: mark
-        sent: opened.Sent.new()
-        record: record
+        consumer_id: consumer_id.clone()
         heard: 0
+        polled: std.sys.Clock.now()
         hidden: false
         failures: 0
         last_capture: 0
@@ -620,6 +612,7 @@ pub fn run(display: str, move hyprland: hypr.Hyprland, target: hypr.Client, pid:
         s.events.close()
         if s.allow_input {
             s.wayland.settle()
+            s.note_echoes()
         }
         s.wayland.close()
     }

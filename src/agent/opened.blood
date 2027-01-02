@@ -14,21 +14,25 @@ const ELSEWHERE_NS: u64 = PRESS_NS
 /// counts as input. What a person does takes longer to open one.
 const BLIP_NS: u64 = 50_000_000
 const MAX_KEPT: u64 = 64
-/// How long after a window closed its stream's last input may still be heard of.
-const GONE_NS: u64 = 1_000_000_000
-/// How long after an agent sent input the compositor may still be telling of it.
-const SENT_NS: u64 = BLIP_NS
-/// The longest an agent is taken to be sending one batch of input, for one that
-/// died while doing so.
-const SENDING_NS: u64 = 1_000_000_000
+/// How long what was heard, and what closed, can still bear on a window: input
+/// rules one out for `ELSEWHERE_NS` before a press, which serves for `PRESS_NS`.
+const KEPT_NS: u64 = ELSEWHERE_NS + PRESS_NS
+/// The input method's words this close together are for one use of its keyboard.
+const SAME_USE_NS: u64 = 5_000_000
 /// How long after the input method used its keyboard Hyprland may still be
 /// telling of that.
 const COMPOSED_NS: u64 = 20_000_000
 /// How long after the consumer's input, or one of its windows coming or going,
 /// the input method's doing is taken to be due to it.
 const CAUSE_NS: u64 = 1_000_000_000
-/// How many of its latest batches an agent keeps on record.
-const SENT_KEPT: u64 = 16
+/// Input read longer than this after the wait before it came some time in
+/// between, too long for the input method's word to say whose it was.
+const TURN_NS: u64 = 20_000_000
+/// How much heard input is looked at. Beyond it the oldest counts as a person's.
+const HEARD_KEPT: u64 = 512
+/// How many of its latest inputs an agent keeps on record, which is as many as
+/// a person types into a popup in a while.
+pub const ECHOES_KEPT: u64 = 256
 
 /// The little-endian number at `at`.
 priv fn word(bytes: [u8], at: u64) -> u64 {
@@ -37,47 +41,31 @@ priv fn word(bytes: [u8], at: u64) -> u64 {
     out
 }
 
-/// When this transport sent input, for the other agents of the same consumer.
-pub struct Sent {
-    /// Start and end of each batch, oldest first. An end of 0 is still going on.
-    priv times: Vec<(u64, u64)>
+/// An input of some agent's: the compositor handled it after `sent`, when it
+/// was queued, and before `heard`, when word of it was read.
+@derive(Copy)
+priv struct Echo {
+    sent: u64
+    heard: u64
 }
 
-pub fn Sent.new() -> Sent {
-    Sent { times: Vec.new<(u64, u64)>() }
-}
-
-pub fn Sent.begin(mut s: Sent, now: u64) {
-    if !s.times.is_empty() {
-        let (from, to) = s.times[s.times.len() - 1]
-        // Batches close together, as a moving pointer's are, are one.
-        if to == 0 || now <= to + SENT_NS {
-            s.times[s.times.len() - 1] = (from, 0)
-            return
-        }
-    }
-    if s.times.len() >= SENT_KEPT { let _ = try s.times.remove(0) }
-    s.times.push((now, 0))
-}
-
-pub fn Sent.end(mut s: Sent, now: u64) {
-    if s.times.is_empty() { return }
-    let (from, _) = s.times[s.times.len() - 1]
-    s.times[s.times.len() - 1] = (from, now)
-}
-
-/// Always the same length, so that a later record leaves nothing of an earlier.
-pub fn Sent.record(s: Sent) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    for (from, to) in s.times {
-        out.push_u64_le(from)
-        out.push_u64_le(to)
-    }
-    for _ in s.times.len()..SENT_KEPT {
-        out.push_u64_le(0)
-        out.push_u64_le(0)
+priv fn echoes(record: [u8]) -> Vec<Echo> {
+    let out = Vec.new<Echo>()
+    let at: u64 = 0
+    while at + 16 <= record.len() {
+        let echo = Echo { sent: word(record, at), heard: word(record, at + 8) }
+        at += 16
+        if echo.heard != 0 { out.push(echo) }
     }
     out
+}
+
+/// Input heard of that was not this agent's. It happened after `since`, when
+/// there was none waiting to be read, and before `at`, when it was read.
+@derive(Copy)
+priv struct Heard {
+    since: u64
+    at: u64
 }
 
 priv struct Gone {
@@ -89,22 +77,24 @@ pub struct Openings {
     /// The consumer's latest press in the window, while the focus has stayed
     /// there, or 0.
     priv pressed: u64
-    /// When input that is not this transport's was last heard of, leaving out
-    /// what is in `recent`.
+    /// When input was last heard of that has left `heard` for want of room.
     priv foreign: u64
-    /// The same within the last `BLIP_NS`.
-    priv recent: Vec<u64>
+    /// The input heard of in the last `KEPT_NS` that nothing has yet shown to be
+    /// the consumer's.
+    priv heard: Vec<Heard>
     priv found: Vec<u64>
-    /// Those of them that closed in the last `GONE_NS`.
+    /// Those of them that closed in the last `KEPT_NS`.
     priv gone: Vec<Gone>
-    /// When one of them opened or closed, in the last `CAUSE_NS`.
+    /// When one of them opened or closed, in the last `KEPT_NS`.
     priv stirs: Vec<u64>
-    /// When the input method answered the consumer, in the last `CAUSE_NS`.
+    /// When the input method answered the consumer, in the last `KEPT_NS`.
     priv composed: Vec<u64>
+    /// Records of the consumer's other agents that have accounted for input.
+    priv matched: Vec<u64>
 }
 
 pub fn Openings.new() -> Openings {
-    Openings { pressed: 0, foreign: 0, recent: Vec.new<u64>(), found: Vec.new<u64>(), gone: Vec.new<Gone>(), stirs: Vec.new<u64>(), composed: Vec.new<u64>() }
+    Openings { pressed: 0, foreign: 0, heard: Vec.new<Heard>(), found: Vec.new<u64>(), gone: Vec.new<Gone>(), stirs: Vec.new<u64>(), composed: Vec.new<u64>(), matched: Vec.new<u64>() }
 }
 
 pub fn Openings.press(mut o: Openings, now: u64) {
@@ -116,42 +106,47 @@ pub fn Openings.left(mut o: Openings) {
     o.pressed = 0
 }
 
-/// Somebody else used the keyboard or the pointer.
-pub fn Openings.disturbed(mut o: Openings, now: u64) {
-    o.age(now)
-    o.recent.push(now)
+/// The seat was used, and not by this agent: some time after `since`, and
+/// before `at`.
+pub fn Openings.disturbed(mut o: Openings, since: u64, at: u64) {
+    o.age(at)
+    if o.heard.len() >= HEARD_KEPT {
+        o.foreign = std.num.max(o.foreign, o.heard[0].at)
+        let _ = try o.heard.remove(0)
+    }
+    o.heard.push(Heard { since: since, at: at })
 }
 
-/// Another agent of this consumer sent input, by its own record: what was heard
-/// of then is not somebody else's.
+/// Another agent of this consumer says, in its record, what input was its own.
+/// Each accounts for one heard here that can have happened at the same time,
+/// and no more: a person's beside it is still there.
 pub fn Openings.excuse(mut o: Openings, record: [u8]) {
-    let at: u64 = 0
-    while at + 16 <= record.len() {
-        let from = word(record, at)
-        let to = word(record, at + 8)
-        at += 16
-        if from == 0 { continue }
-        let until = if to == 0 { from + SENDING_NS } else { to + SENT_NS }
-        o.recent.retain { heard => heard < from || heard > until }
+    for echo in echoes(record) {
+        if o.matched.contains(echo.heard) { continue }
+        for i in 0..o.heard.len() {
+            if o.heard[i].since <= echo.heard && echo.sent <= o.heard[i].at {
+                let _ = try o.heard.remove(i)
+                if o.matched.len() >= 4 * ECHOES_KEPT { let _ = try o.matched.remove(0) }
+                o.matched.push(echo.heard)
+                break
+            }
+        }
     }
 }
 
-/// The input method used its virtual keyboard, as heard at `now`. Its doing is
-/// left out if the consumer led to it: one of its windows came or went, or
-/// `records`, of its agents' input, shows some shortly before.
+/// The input method used its virtual keyboard, as heard at `now`. The one input
+/// that follows is left out if the consumer led to it: one of its windows came
+/// or went, or `records`, of its agents' input, shows some shortly before.
 pub fn Openings.composed(mut o: Openings, now: u64, records: Vec<std.bytes.Bytes>) {
+    // It names the keyboard more than once for one use of it.
+    if !o.composed.is_empty() && now <= o.composed[o.composed.len() - 1] + SAME_USE_NS { return }
     let caused = false
     for at in o.stirs {
         if at <= now && now <= at + CAUSE_NS { caused = true }
     }
     for record in records {
-        let bytes = record.view_of()
-        let at: u64 = 0
-        while at + 16 <= bytes.len() {
-            let from = word(bytes, at)
-            let to = word(bytes, at + 8)
-            at += 16
-            if from != 0 && from <= now && now <= std.num.max(from, to) + CAUSE_NS { caused = true }
+        for echo in echoes(record.view_of()) {
+            if echo.sent <= now && now <= echo.heard + CAUSE_NS { caused = true }
         }
     }
     if caused { o.composed.push(now) }
@@ -168,25 +163,41 @@ pub fn Openings.streams(o: Openings) -> Vec<u64> {
 }
 
 priv fn Openings.age(mut o: Openings, now: u64) {
+    o.heard.retain { heard => heard.at + KEPT_NS >= now }
+    o.composed.retain { at => at + KEPT_NS >= now }
+    o.stirs.retain { at => at + KEPT_NS >= now }
+    o.gone.retain { gone => gone.at + KEPT_NS >= now }
+}
+
+/// When somebody else was last heard to use the seat, for all that is known by
+/// `now`.
+priv fn Openings.somebody(o: Openings, now: u64) -> u64 {
     // A person's input reaches Hyprland before the input method passes it on,
-    // so what follows the input method's is not theirs.
-    for at in o.composed {
-        o.recent.retain { heard => heard < at || heard > at + COMPOSED_NS }
+    // so the one that follows the input method's word is not theirs. One only.
+    let answered = Vec.new<u64>()
+    for word in o.composed {
+        for i in 0..o.heard.len() {
+            let heard = o.heard[i]
+            if heard.at >= word && heard.at <= word + COMPOSED_NS && heard.at - heard.since <= TURN_NS && !answered.contains(i) {
+                answered.push(i)
+                break
+            }
+        }
     }
-    o.composed.retain { at => at + CAUSE_NS >= now }
-    o.stirs.retain { at => at + CAUSE_NS >= now }
-    o.gone.retain { gone => gone.at + GONE_NS >= now }
-    for at in o.recent {
-        if at + BLIP_NS < now { o.foreign = std.num.max(o.foreign, at) }
+    let last = o.foreign
+    for i in 0..o.heard.len() {
+        // A window's own appearing may have made the latest.
+        if o.heard[i].at + BLIP_NS < now && !answered.contains(i) { last = std.num.max(last, o.heard[i].at) }
     }
-    o.recent.retain { at => at + BLIP_NS >= now }
+    last
 }
 
 /// A window has opened. True if it is put down to the consumer.
 pub fn Openings.opened(mut o: Openings, address: u64, now: u64) -> bool {
     o.age(now)
     if o.pressed == 0 || now > o.pressed + PRESS_NS { return false }
-    if o.foreign != 0 && o.foreign + ELSEWHERE_NS > o.pressed { return false }
+    let foreign = o.somebody(now)
+    if foreign != 0 && foreign + ELSEWHERE_NS > o.pressed { return false }
     if o.found.contains(address) { return false }
     if o.found.len() >= MAX_KEPT { let _ = try o.found.remove(0) }
     o.found.push(address)
@@ -214,9 +225,9 @@ const SECOND: u64 = 1_000_000_000
 
 priv fn after(press: u64, foreign: u64, now: u64) -> bool {
     let o = Openings.new()
-    if foreign != 0 && foreign < press { o.disturbed(foreign) }
+    if foreign != 0 && foreign < press { o.disturbed(foreign - MS, foreign) }
     if press != 0 { o.press(press) }
-    if foreign >= press && foreign != 0 { o.disturbed(foreign) }
+    if foreign >= press && foreign != 0 { o.disturbed(foreign - MS, foreign) }
     o.opened(7, now)
 }
 
@@ -267,92 +278,96 @@ priv fn again(mut o: Openings) -> bool {
     o.opened(8, 106 * SECOND)
 }
 
-/// Input heard at `at` after the popup closed at 104 s.
-priv fn after_close(at: u64) -> bool {
-    let o = popup()
-    assert o.closed(7, 104 * SECOND)
-    o.disturbed(at)
-    again(mut o)
+/// A record of input sent and heard at each pair of times.
+priv fn record(at: [(u64, u64)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for (sent, heard) in at {
+        out.push_u64_le(sent)
+        out.push_u64_le(heard)
+    }
+    out
 }
 
-/// Input heard at `at`, the input method having used its keyboard at `ime`,
-/// after the popup opened at 101 s and closed at 104 s.
-priv fn after_ime(ime: u64, at: u64) -> bool {
+/// Input read at `at`, soon after a wait.
+priv fn Openings.prompt(mut o: Openings, at: u64) {
+    o.disturbed(at - MS, at)
+}
+
+/// Input heard at each of `heard`, the input method having used its keyboard at
+/// `ime`, after the popup opened at 101 s and closed at 104 s.
+priv fn after_ime(ime: u64, heard: [u64]) -> bool {
     let o = popup()
     assert o.closed(7, 104 * SECOND)
     o.composed(ime, Vec.new<std.bytes.Bytes>())
-    o.disturbed(at)
+    for at in heard { o.prompt(at) }
     again(mut o)
 }
 
 test "the input method answering the consumer's popup does not rule out the next" {
+    let ime = 104 * SECOND + 20 * MS
     // As the popup closes, which is what ruled the next one out.
-    assert after_ime(104 * SECOND + 20 * MS, 104 * SECOND + 22 * MS)
+    assert after_ime(ime, [ime + 2 * MS])
     // Somebody's input before the input method's, or well after it, still does.
-    assert !after_ime(104 * SECOND + 20 * MS, 104 * SECOND + 19 * MS)
-    assert !after_ime(104 * SECOND + 20 * MS, 104 * SECOND + 50 * MS)
+    assert !after_ime(ime, [ime - MS])
+    assert !after_ime(ime, [ime + 30 * MS])
+    // So does a second one just after it: it answers for one only.
+    assert !after_ime(ime, [ime + 2 * MS, ime + 9 * MS])
     // As does the input method's doing that the consumer did not lead to.
-    assert !after_ime(105 * SECOND + 5 * MS, 105 * SECOND + 7 * MS)
-    // Opening too.
+    assert !after_ime(105 * SECOND + 5 * MS, [105 * SECOND + 7 * MS])
+    // Opening too, and its two words for one use are one.
     let opening = popup()
     opening.composed(101 * SECOND + 40 * MS, Vec.new<std.bytes.Bytes>())
-    opening.disturbed(101 * SECOND + 41 * MS)
+    opening.composed(101 * SECOND + 41 * MS, Vec.new<std.bytes.Bytes>())
+    assert opening.composed.len() == 1
+    opening.prompt(101 * SECOND + 42 * MS)
     assert again(mut opening)
     // Without the input method's word, a window closing excuses nothing.
     let silent = popup()
     assert silent.closed(7, 104 * SECOND)
-    silent.disturbed(104 * SECOND + 22 * MS)
+    silent.prompt(104 * SECOND + 22 * MS)
     assert !again(mut silent)
 }
 
 test "the input method answering the consumer's own input does not rule it out" {
-    let sent = Sent.new()
-    sent.begin(100 * SECOND)
-    sent.end(100 * SECOND + MS)
     let o = Openings.new()
     o.press(100 * SECOND)
-    o.composed(100 * SECOND + 30 * MS, [sent.record()])
-    o.disturbed(100 * SECOND + 32 * MS)
+    o.composed(100 * SECOND + 30 * MS, [record([(100 * SECOND, 100 * SECOND + MS)])])
+    o.prompt(100 * SECOND + 32 * MS)
     assert o.opened(7, 101 * SECOND)
 }
 
-/// Input heard at `at`, with the popup's agent having sent some from 103 s for
-/// 2 ms.
-priv fn beside(at: u64) -> bool {
-    let sent = Sent.new()
-    sent.begin(103 * SECOND)
-    sent.end(103 * SECOND + 2 * MS)
-    let record = sent.record()
-    assert record.len() == 256
+test "what was read late cannot be put down to the input method" {
     let o = popup()
-    o.disturbed(at)
+    assert o.closed(7, 104 * SECOND)
+    o.composed(104 * SECOND + MS, Vec.new<std.bytes.Bytes>())
+    o.disturbed(104 * SECOND - 100 * MS, 104 * SECOND + 2 * MS)
+    assert !again(mut o)
+}
+
+/// Input heard between each pair of `heard`, the popup's own agent's record
+/// being of `sent`.
+priv fn beside(sent: [(u64, u64)], heard: [(u64, u64)]) -> bool {
+    let o = popup()
+    for (since, at) in heard { o.disturbed(since, at) }
     assert o.streams().len() == 1
-    o.excuse(record.view_of())
+    let found = record(sent)
+    // As often as it is read.
+    o.excuse(found.view_of())
+    o.excuse(found.view_of())
     again(mut o)
 }
 
 test "input that the popup's own agent sent does not rule out the next" {
-    assert beside(103 * SECOND + MS)
-    assert beside(103 * SECOND + 40 * MS)
-    // A person's, before the agent sent anything or some time after.
-    assert !beside(103 * SECOND - MS)
-    assert !beside(103 * SECOND + 60 * MS)
-}
-
-test "a batch still being sent counts, for a while, and close batches are one" {
-    let sent = Sent.new()
-    sent.begin(100 * SECOND)
-    let o = Openings.new()
-    o.disturbed(100 * SECOND + 500 * MS)
-    o.excuse(sent.record().view_of())
-    assert o.recent.is_empty()
-    sent.end(100 * SECOND + MS)
-    sent.begin(100 * SECOND + 20 * MS)
-    sent.end(100 * SECOND + 21 * MS)
-    assert sent.times.len() == 1 && sent.times[0] == (100 * SECOND, 100 * SECOND + 21 * MS)
-    for i in 1..40u64 {
-        sent.begin(100 * SECOND + i * SECOND)
-        sent.end(100 * SECOND + i * SECOND + MS)
-    }
-    assert sent.times.len() == 16
+    let at = 103 * SECOND
+    let sent = (at, at + 3 * MS)
+    assert beside([sent], [(at - MS, at + 2 * MS)])
+    // However late either of them is to read of it.
+    assert beside([(at, at + 900 * MS)], [(at - MS, at + 2 * MS)])
+    assert beside([sent], [(at - MS, at + 900 * MS)])
+    // A person's, before the agent sent anything or after it had heard.
+    assert !beside([sent], [(at - 5 * MS, at - MS)])
+    assert !beside([sent], [(at + 4 * MS, at + 9 * MS)])
+    // Or even at the same time: the agent's accounts for itself only.
+    assert !beside([sent], [(at - MS, at + 2 * MS), (at - MS, at + 2 * MS)])
+    assert !beside([], [(at - MS, at + 2 * MS)])
 }
