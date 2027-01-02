@@ -243,6 +243,14 @@ kind of window to the other. Each repository carries the same
   marked one by its consumer: their Hyprland addresses, 8 bytes each,
   little-endian, at most 64. `x11-bridge-agent` streams those of a browser it is
   already showing. A transport that starts empties the file.
+- A `wayland-bridge-agent` that takes input records what of its own the
+  compositor has handled in `<mark>.input-<consumer>`, beside the mark: 256
+  pairs of times, 8 bytes each, little-endian, `CLOCK_MONOTONIC` nanoseconds,
+  when a batch was queued and when word of it was read. Unused pairs are zero.
+  `<consumer>` is the name in `WAYLAND_BRIDGE_CONSUMER`, up to 64 letters,
+  digits, `-` and `_`, which whatever starts a consumer's agents gives to all of
+  them and to no other consumer's; without one nothing is written or read. The
+  file is written aside and renamed, so it is never read half written.
 - A new key press, not a repeat or a key held since before, moves the focus to
   the transport's window only while Hyprland's active window has a live mark,
   and never under a session lock. A dialog or launcher that holds the keyboard
@@ -262,17 +270,48 @@ is put down to the consumer when all of these hold:
 - The focus has not gone to another window since.
 - Nobody else has used the keyboard or pointer since 6 seconds before the press,
   as a window that they asked for may take as long to open.
-  `ext_idle_notifier_v1` version 2 tells of all input to the seat, and a
-  `wl_display.sync` after each batch of the agent's own tells that apart. Input
-  in the last 50 ms does not count, as a window that appears under the pointer
-  is itself taken for some.
+  `ext_idle_notifier_v1` version 2 tells of all input to the seat. The agent
+  asks the compositor to answer just before and just after each batch of its
+  own, and what is heard between the two answers is its own. The compositor
+  takes a client's requests in one go, so nothing else falls between them.
+  Input in the last 50 ms before the window does not count, as a window that
+  appears under the pointer is itself taken for some.
+
+Some input that is not this transport's is still the consumer's, and is not held
+against it:
+
+- What the agents of the popups it opened sent, such as the keys that close one
+  or the release as its stream ends. Each of the consumer's agents
+  [records](#streamed-window-marks) when its own input was queued and when it
+  heard of it; this agent knows when it had nothing left to read and when it
+  read each input. One record accounts for one input heard in between, however
+  late either of them runs, and for no more: a person's input beside it is
+  still one too many. Only the popups on record here, of the same consumer, are
+  looked at. Moving the pointer is not input to the seat, and records nothing.
+- What the input method does in answer. Fcitx, which Omarchy runs, uses its
+  virtual keyboard when a window opens or closes or the focus moves. Hyprland
+  names that keyboard on its event socket, and the first input heard within
+  20 ms of that is left out, if one of the consumer's popups came or went, or
+  one of its agents sent input, in the second before. Not input read more than
+  20 ms after the agent last had nothing to read.
+
+What can still go wrong:
+
+- A person's input within 5 ms of the consumer's is heard as one with it, and so
+  is missed.
+- A person's input can be taken for fcitx's where fcitx answers without causing
+  input of its own, if it comes within those 20 ms.
+- On a busy machine fcitx's input may be heard too late, and the popup is then
+  left out.
+- The records, like the marks, can be written by any process of the same user.
 
 Anything else is left out, so a popup can be missed while somebody uses the
-desktop or another viewer, and for 6 seconds after. Without that protocol nothing is recorded. Input at
-the desktop is not heard of while the agent's own has not been answered, or
-within 5 ms after it, what was done there before the
-stream began is not known, and a program that opens a window by itself within
-those 6 seconds cannot be told from the consumer.
+desktop or another viewer, and for 6 seconds after. Streams of the consumer's
+other applications count as another viewer, and so do the agents of the popup a
+popup was opened from. Input methods other than fcitx5 are not allowed for.
+Without that protocol nothing is recorded. What was done at the desktop before
+the stream began is not known, and a program that opens a window by itself
+within those 6 seconds cannot be told from the consumer.
 
 ## Verification
 

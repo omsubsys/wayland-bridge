@@ -90,7 +90,9 @@ def expected_rgba(width, height, y_invert=False):
 
 
 class Compositor:
-    def __init__(self, path, width=96, height=64):
+    def __init__(self, path, width=96, height=64, beside=None):
+        """`beside` is a compositor this one shares a seat with, so that a second
+        agent can be run: each hears of what the other's does."""
         self.width, self.height, self.stride_padding = width, height, 0
         self.format = 1  # XRGB8888
         self.y_invert = False
@@ -117,7 +119,10 @@ class Compositor:
         self.idle = None  # the agent's notification of input to the seat
         self._credits = 0
         self._waiting = []
-        self._lock = threading.RLock()
+        self._lock = beside._lock if beside else threading.RLock()
+        self.seat = beside.seat if beside else []
+        self._out = bytearray()
+        self.seat.append(self)
         self._stop = False
         self._client = None
         self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -250,7 +255,6 @@ class Compositor:
         self._send(1, 1, struct.pack("<I", obj))
 
     def _run(self):
-        self._out = bytearray()
         buffer, fds = bytearray(), []
         while not self._stop:
             if self.stall and self._client:
@@ -312,7 +316,7 @@ class Compositor:
         assert at == len(body), f"{name} has {len(body) - at} unread bytes"
         self.log.append((interface, name, [None if k == "h" else a for k, a in zip(signature, args)]))
 
-        if interface in ("zwp_virtual_keyboard_v1", "zwlr_virtual_pointer_v1") and name in ("key", "button", "axis", "motion_absolute"):
+        if interface in ("zwp_virtual_keyboard_v1", "zwlr_virtual_pointer_v1") and name in ("key", "modifiers", "button", "axis", "motion_absolute"):
             self._stir()
         if name == "sync" and self.hold_sync:
             self.objects[args[0]] = "wl_callback"
@@ -413,9 +417,12 @@ class Compositor:
 
     def _stir(self):
         """The seat is used, and is idle again at once."""
-        if self.idle:
-            self._send(self.idle, 1)
-            self._send(self.idle, 0)
+        for each in self.seat:
+            if each.idle:
+                each._send(each.idle, 1)
+                each._send(each.idle, 0)
+                if each is not self:
+                    each._flush()
 
     def touch(self):
         """Somebody at the desktop uses the keyboard or the pointer."""
@@ -662,6 +669,7 @@ class Fixture:
         self.hypr = Hyprland(self.runtime)
         self.wayland = Compositor(os.path.join(self.runtime, "wayland-test"), width, height)
         self.processes = []
+        self.consumer = None  # what the agents started next are told of theirs
 
     def __enter__(self):
         return self
@@ -713,7 +721,8 @@ class Stream:
             command = ["/bin/sh", "-c", f'trap "" {int(ignoring)}; exec "$@"', "sh", *command]
         self.process = subprocess.Popen(
             # The first directory is where a test puts a stand-in for a program.
-            command, env={"XDG_RUNTIME_DIR": fixture.runtime, "PATH": f"{fixture.runtime}/bin:/usr/bin:/bin"},
+            command, env={"XDG_RUNTIME_DIR": fixture.runtime, "PATH": f"{fixture.runtime}/bin:/usr/bin:/bin",
+                          **({"WAYLAND_BRIDGE_CONSUMER": fixture.consumer} if fixture.consumer else {})},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
         )
         self.raw = bytearray()

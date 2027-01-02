@@ -182,7 +182,10 @@ priv fn work() -> Option<i32> needs { sys.Shim, std.sys.Host, std.os.Libc } fail
         } else {
             std.path.join(runtime_dir, options.display)
         }
-        return stream.run(display, hyprland, target, options.pid, generation, options.allow_input)?
+        // Who the consumer is, if whatever started this says: its transports
+        // share a name that no other consumer has.
+        let consumer = std.sys.Env.var("WAYLAND_BRIDGE_CONSUMER") ?? ""
+        return stream.run(display, hyprland, target, options.pid, generation, options.allow_input, consumer)?
     }
     let out = catalogue(hyprland.clients()?, generation)?
     write_stdout(out.view_of())?

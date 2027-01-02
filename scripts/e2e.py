@@ -1571,6 +1571,255 @@ def nothing_is_recorded_without_word_of_other_input(fixture):
     never_recorded(fixture)
 
 
+IME = "activelayout>>hl-virtual-keyboard-fcitx5,English (US)"
+NEXT = "0x88"
+
+
+def click_again(fixture, stream):
+    fixture.hypr.active = ADDRESS
+    sent = len(fixture.wayland.buttons())
+    stream.button(1, True)
+    stream.button(1, False)
+    until(lambda: len(fixture.wayland.buttons()) >= sent + 2, "the next click")
+    time.sleep(0.1)
+
+
+def a_popup_came_and_went(fixture):
+    stream = clicked(fixture)
+    opens(fixture)
+    until(lambda: opened(fixture) == [POPUP], "the popup")
+    return stream
+
+
+@test
+def the_input_method_answering_a_popup_closing_does_not_rule_out_the_next(fixture):
+    stream = a_popup_came_and_went(fixture)
+    fixture.hypr.emit(f"closewindow>>{POPUP[2:]}")
+    until(lambda: opened(fixture) == [], "the popup to be forgotten")
+    fixture.hypr.emit(IME)
+    time.sleep(0.005)
+    fixture.wayland.touch()
+    time.sleep(0.2)
+    click_again(fixture, stream)
+    opens(fixture, NEXT)
+    until(lambda: opened(fixture) == [NEXT], "the next popup")
+
+
+@test
+def somebody_acting_as_a_popup_closes_still_rules_out_the_next(fixture):
+    stream = a_popup_came_and_went(fixture)
+    fixture.wayland.touch()
+    time.sleep(0.005)
+    fixture.hypr.emit(f"closewindow>>{POPUP[2:]}")
+    until(lambda: opened(fixture) == [], "the popup to be forgotten")
+    time.sleep(0.2)
+    click_again(fixture, stream)
+    opens(fixture, NEXT)
+    time.sleep(0.4)
+    assert opened(fixture) == [], opened(fixture)
+
+
+POPUP_ID = int(POPUP, 16)
+
+
+def input_record(fixture, address, consumer):
+    return f"{mark_path(fixture, address)}.input-{consumer}"
+
+
+def recorded_input(fixture, address, consumer):
+    """When the consumer's agent of a window says it sent and heard input of
+    its own."""
+    try:
+        with open(input_record(fixture, address, consumer), "rb") as file:
+            data = file.read()
+    except FileNotFoundError:
+        return []
+    assert len(data) == 4096, len(data)
+    return [(sent, heard) for sent, heard in struct.iter_unpack("<QQ", data) if heard]
+
+
+class Beside:
+    """An opener's agent of consumer "one", its popup open, and an agent of
+    `consumer` streaming the popup, on the same seat."""
+
+    def __init__(self, fixture, consumer="one"):
+        self.fixture = fixture
+        fixture.consumer = "one"
+        self.opener = a_popup_came_and_went(fixture)
+        self.compositor = Compositor(os.path.join(fixture.runtime, "wayland-popup"), beside=fixture.wayland)
+        fixture.hypr.clients = [client(), client(address=POPUP, at=[700, 700])]
+        fixture.consumer = consumer
+        self.popup = fixture.stream(allow_input=True, window=str(POPUP_ID), display="wayland-popup")
+        self.popup.expect(FRAME)
+        time.sleep(0.2)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.popup.stop()
+        self.compositor.close()
+
+    def click(self):
+        self.fixture.hypr.active = POPUP
+        sent = len(self.compositor.buttons())
+        self.popup.motion(5, 6)
+        self.popup.button(1, True)
+        until(lambda: len(self.compositor.buttons()) > sent, "the press in the popup")
+        time.sleep(0.03)
+        self.popup.button(1, False)
+        until(lambda: len(self.compositor.buttons()) > sent + 1, "the release in the popup")
+
+    def next(self):
+        """Whether the window the opener's consumer opens now is put down to it."""
+        time.sleep(0.2)
+        click_again(self.fixture, self.opener)
+        opens(self.fixture, NEXT)
+        time.sleep(0.4)
+        return NEXT in opened(self.fixture)
+
+
+@test
+def input_of_the_popups_own_agent_does_not_rule_out_the_next(fixture):
+    with Beside(fixture) as beside:
+        beside.click()
+        until(lambda: recorded_input(fixture, POPUP, "one"), "the record")
+        assert beside.next(), opened(fixture)
+
+
+@test
+def another_viewers_input_in_the_popup_rules_out_the_next(fixture):
+    with Beside(fixture, consumer="two") as beside:
+        beside.click()
+        assert not beside.next(), opened(fixture)
+
+
+@test
+def motion_over_the_popup_does_not_excuse_a_persons_input(fixture):
+    with Beside(fixture) as beside:
+        fixture.hypr.active = POPUP
+        for i in range(20):
+            beside.popup.motion(5 + i % 5, 6)
+            if i == 10:
+                fixture.wayland.touch()
+            time.sleep(0.01)
+        assert not beside.next(), opened(fixture)
+
+
+@test
+def input_the_popups_agent_dropped_excuses_nothing(fixture):
+    with Beside(fixture) as beside:
+        # Dropped: the pointer has no position yet, so nothing is sent.
+        beside.popup.button(4, True)
+        beside.popup.button(4, False)
+        time.sleep(0.01)
+        fixture.wayland.touch()
+        assert recorded_input(fixture, POPUP, "one") == []
+        assert not beside.next(), opened(fixture)
+
+
+@test
+def a_persons_input_beside_the_popups_agents_is_not_excused(fixture):
+    with Beside(fixture) as beside:
+        beside.click()
+        time.sleep(0.02)
+        fixture.wayland.touch()
+        assert not beside.next(), opened(fixture)
+
+
+@test
+def the_popups_input_read_late_by_the_opener_does_not_rule_out_the_next(fixture):
+    with Beside(fixture) as beside:
+        stalled(fixture, beside.opener, beside.click)
+        assert beside.next(), opened(fixture)
+
+
+@test
+def the_popups_input_handled_late_does_not_rule_out_the_next(fixture):
+    """As on a loaded machine: the compositor gets to it well after it is sent."""
+    with Beside(fixture) as beside:
+        beside.compositor.stall = True
+        fixture.hypr.active = POPUP
+        beside.popup.motion(5, 6)
+        beside.popup.button(1, True)
+        beside.popup.button(1, False)
+        time.sleep(0.3)
+        beside.compositor.stall = False
+        until(lambda: len(beside.compositor.buttons()) > 1, "the click in the popup")
+        assert beside.next(), opened(fixture)
+
+
+@test
+def a_persons_input_ahead_of_the_popups_in_the_compositor_is_not_its_own(fixture):
+    with Beside(fixture) as beside:
+        beside.compositor.stall = True
+        fixture.hypr.active = POPUP
+        beside.popup.motion(5, 6)
+        beside.popup.button(1, True)
+        time.sleep(0.02)
+        fixture.wayland.touch()
+        time.sleep(0.02)
+        beside.compositor.stall = False
+        until(lambda: beside.compositor.buttons(), "the press in the popup")
+        assert not beside.next(), opened(fixture)
+
+
+def stalled(fixture, stream, meanwhile):
+    """Hold the agent up while `meanwhile` happens, then let it read it all."""
+    os.kill(stream.process.pid, signal.SIGSTOP)
+    try:
+        meanwhile()
+        time.sleep(0.1)
+    finally:
+        os.kill(stream.process.pid, signal.SIGCONT)
+    time.sleep(0.2)
+
+
+@test
+def input_read_late_is_not_excused_as_the_input_methods(fixture):
+    stream = a_popup_came_and_went(fixture)
+    fixture.hypr.emit(f"closewindow>>{POPUP[2:]}")
+    until(lambda: opened(fixture) == [], "the popup to be forgotten")
+
+    def somebody_then_the_input_method():
+        fixture.wayland.touch()
+        time.sleep(0.1)
+        fixture.hypr.emit(IME)
+
+    stalled(fixture, stream, somebody_then_the_input_method)
+    click_again(fixture, stream)
+    opens(fixture, NEXT)
+    time.sleep(0.4)
+    assert opened(fixture) == [], opened(fixture)
+
+
+@test
+def the_input_method_answers_for_one_input_only(fixture):
+    stream = a_popup_came_and_went(fixture)
+    fixture.hypr.emit(f"closewindow>>{POPUP[2:]}")
+    until(lambda: opened(fixture) == [], "the popup to be forgotten")
+    fixture.hypr.emit(IME)
+    time.sleep(0.002)
+    fixture.wayland.touch()
+    time.sleep(0.008)
+    fixture.wayland.touch()
+    time.sleep(0.2)
+    click_again(fixture, stream)
+    opens(fixture, NEXT)
+    time.sleep(0.4)
+    assert opened(fixture) == [], opened(fixture)
+
+
+@test
+def an_agent_says_when_its_input_was_heard(fixture):
+    fixture.consumer = "one"
+    before = time.monotonic_ns()
+    clicked(fixture)
+    heard = until(lambda: recorded_input(fixture, ADDRESS, "one"), "the record")
+    assert all(before <= sent <= at <= time.monotonic_ns() for sent, at in heard), heard
+    assert not [name for name in os.listdir(os.path.dirname(mark_path(fixture, ADDRESS))) if name.count(".") > 1]
+
+
 @test
 def what_an_earlier_transport_recorded_is_cleared(fixture):
     with open(mark_path(fixture, ADDRESS), "wb") as file:
